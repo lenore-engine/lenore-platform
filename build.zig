@@ -24,30 +24,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // The Wayland backend talks to libwayland-client rather than reimplementing
-    // the wire protocol, because it cannot do otherwise: the wl_display handed
-    // to vkCreateWaylandSurfaceKHR has to be one the driver can drive, and the
-    // RADV build on this host lists libwayland-client.so.0 in its own
-    // DT_NEEDED. Building it needs the library's development symlink, from
-    // `wayland-devel` on Chimera.
-    if (target.result.os.tag == .linux) {
-        mod.link_libc = true;
-        mod.linkSystemLibrary("wayland-client", .{});
-        // The compositor sends a keymap and a modifier mask, and the client is
-        // what turns a keycode into a character. xkbcommon is that rule set.
-        mod.linkSystemLibrary("xkbcommon", .{});
-    }
-
-    // The Win32 backend calls user32 for windows, messages and the clipboard,
-    // and kernel32 for its wait timer and clipboard memory; the system font
-    // lookup calls dwrite. Named here as well as on each extern declaration so
-    // the dependency is a build fact a reader finds without opening the source.
-    // None needs libc: Zig links them from the import libraries it ships.
-    if (target.result.os.tag == .windows) {
-        mod.linkSystemLibrary("user32", .{});
-        mod.linkSystemLibrary("kernel32", .{});
-        mod.linkSystemLibrary("dwrite", .{});
-    }
+    configurePlatform(mod, target.result.os.tag);
 
     // Regenerates the Zig protocol bindings from the vendored XML. Not part of
     // an ordinary build: the output is committed, so a build compiles ordinary
@@ -93,9 +70,56 @@ pub fn build(b: *std.Build) void {
     // addTest collects test blocks from the root module of its compilation only.
     // The suite above imports lenore-platform rather than being it, so a `test`
     // written beside the code in src/ would never run and would stay green
-    // forever. This second binary is that module.
-    const module_tests = b.addTest(.{ .root_module = mod });
+    // forever (Zig std.Build.addTest). Compile the same source and platform
+    // links separately so the C oracle and its headers cannot reach consumers.
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    configurePlatform(test_mod, target.result.os.tag);
+    if (target.result.os.tag == .linux) {
+        const reference = b.createModule(.{
+            .root_source_file = b.path("tests/pw_reference.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        test_mod.addImport("pw-reference", reference);
+        const cflags = b.run(&.{ "pkg-config", "--cflags", "libpipewire-0.3" });
+        var flags: std.ArrayList([]const u8) = .empty;
+        var tokens = std.mem.tokenizeAny(u8, cflags, " \t\r\n");
+        while (tokens.next()) |flag| flags.append(b.allocator, flag) catch @panic("OOM");
+        test_mod.addCSourceFile(.{ .file = b.path("tests/pw_reference.c"), .flags = flags.items });
+    }
+    const module_tests = b.addTest(.{ .root_module = test_mod });
     test_step.dependOn(&b.addRunArtifact(module_tests).step);
+}
+
+fn configurePlatform(mod: *std.Build.Module, os: std.Target.Os.Tag) void {
+    // The Wayland backend talks to libwayland-client rather than reimplementing
+    // the wire protocol, because it cannot do otherwise: the wl_display handed
+    // to vkCreateWaylandSurfaceKHR has to be one the driver can drive, and the
+    // RADV build on this host lists libwayland-client.so.0 in its own
+    // DT_NEEDED. Building it needs the library's development symlink, from
+    // `wayland-devel` on Chimera.
+    if (os == .linux) {
+        mod.link_libc = true;
+        mod.linkSystemLibrary("wayland-client", .{});
+        // The compositor sends a keymap and a modifier mask, and the client is
+        // what turns a keycode into a character. xkbcommon is that rule set.
+        mod.linkSystemLibrary("xkbcommon", .{});
+    }
+
+    // The Win32 backend calls user32 for windows, messages and the clipboard,
+    // and kernel32 for its wait timer and clipboard memory; the system font
+    // lookup calls dwrite. Named here as well as on each extern declaration so
+    // the dependency is a build fact a reader finds without opening the source.
+    // None needs libc: Zig links them from the import libraries it ships.
+    if (os == .windows) {
+        mod.linkSystemLibrary("user32", .{});
+        mod.linkSystemLibrary("kernel32", .{});
+        mod.linkSystemLibrary("dwrite", .{});
+    }
 }
 
 // Sorted names of the `.zig` files directly in `dir_path`, or nothing if the

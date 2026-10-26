@@ -29,3 +29,13 @@ test "the window-facing surface is compiled" {
     _ = &platform.Window.clipboardText;
     _ = &platform.Window.setClipboardText;
 }
+
+test "the audio server-facing surface is compiled" {
+    if (comptime @import("builtin").target.os.tag == .linux) {
+        _ = &platform.AudioOutput.open;
+        _ = &platform.AudioOutput.close;
+        _ = &platform.AudioOutput.setActive;
+        _ = &platform.AudioOutput.state;
+        _ = &platform.AudioOutput.processFailure;
+    }
+}

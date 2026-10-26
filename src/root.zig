@@ -50,3 +50,22 @@ pub const FocusEvent = events.FocusEvent;
 pub const SurfaceMetrics = events.SurfaceMetrics;
 pub const Payload = events.Payload;
 pub const Event = events.Event;
+
+pub const AudioOutput = @import("audio.zig").Output;
+pub const AudioFormat = @import("audio.zig").Format;
+pub const AudioChannel = @import("audio.zig").Channel;
+pub const AudioOptions = @import("audio.zig").Options;
+pub const AudioRender = @import("audio.zig").Render;
+pub const AudioTiming = @import("audio.zig").Timing;
+pub const AudioState = @import("audio.zig").State;
+pub const AudioError = @import("audio.zig").Error;
+pub const AudioActiveError = @import("audio.zig").ActiveError;
+pub const AudioProcessFailure = @import("audio.zig").ProcessFailure;
+
+test {
+    if (comptime @import("builtin").target.os.tag == .linux) {
+        _ = @import("backend/linux/pw/pod.zig");
+        _ = @import("backend/linux/pw/client.zig");
+        _ = @import("backend/linux/PipeWire.zig");
+    }
+}
