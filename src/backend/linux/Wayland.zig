@@ -19,8 +19,8 @@ const wl_posix = @import("wl/posix.zig");
 
 // Native Wayland backend.
 //
-// A connection, its surfaces, and one seat. A surface is a toplevel or a layer
-// surface, and either way its configure sequence turns into SurfaceMetrics here; everything a person operates lives in wl/seat.zig, which
+// A connection, its surfaces, and one seat. A surface is a toplevel, a layer
+// surface or a popup, and each way its configure sequence turns into SurfaceMetrics here; everything a person operates lives in wl/seat.zig, which
 // routes by surface back into the window that owns it.
 //
 // Two lifetimes decide the shape of everything below, and both come from the
@@ -393,6 +393,86 @@ pub const Platform = struct {
         };
     }
 
+    pub fn createPopup(
+        self: *Platform,
+        parent: *Window,
+        options: window.PopupOptions,
+    ) window.CreatePopupError!Window {
+        const connection = self.connection;
+        const compositor = connection.compositor orelse return error.WindowCreationFailed;
+        const wm_base = connection.wm_base orelse return error.WindowCreationFailed;
+
+        // The compositor copies the rules when get_popup is made, and the
+        // positioner can go after it (xdg-shell.xml, xdg_positioner).
+        const positioner = wm_base.createPositioner() catch return error.WindowCreationFailed;
+        defer positioner.destroy();
+        const largest = std.math.maxInt(i32);
+        positioner.setSize(@intCast(@min(options.size.width, largest)), @intCast(@min(options.size.height, largest)));
+        positioner.setAnchorRect(options.rect.x, options.rect.y, options.rect.width, options.rect.height);
+        positioner.setAnchor(positionerPlacement(xdg.Positioner.Anchor, options.anchor));
+        positioner.setGravity(positionerPlacement(xdg.Positioner.Gravity, options.gravity));
+        positioner.setConstraintAdjustment(adjustmentBits(options.adjustment));
+        positioner.setOffset(options.offset[0], options.offset[1]);
+
+        const surface = compositor.createSurface() catch return error.WindowCreationFailed;
+        errdefer surface.destroy();
+
+        const xdg_surface = wm_base.getXdgSurface(surface) catch return error.WindowCreationFailed;
+        errdefer xdg_surface.destroy();
+
+        // A layer surface is not an xdg_surface. Its popup is made without a
+        // parent, and the layer shell gives it one before the first commit
+        // (wlr-layer-shell-unstable-v1.xml, zwlr_layer_surface_v1.get_popup).
+        const xdg_parent: ?*xdg.Surface = switch (parent.role) {
+            .toplevel => |role| role.xdg_surface,
+            .popup => |role| role.xdg_surface,
+            .layer => null,
+        };
+        const popup = xdg_surface.getPopup(xdg_parent, positioner) catch return error.WindowCreationFailed;
+        errdefer popup.destroy();
+        switch (parent.role) {
+            .layer => |layer_surface| layer_surface.getPopup(popup),
+            .toplevel, .popup => {},
+        }
+
+        const grabbed = options.grab and grab: {
+            const seat = if (connection.seat) |*value| value else {
+                std.log.warn("wayland: no seat to grab with; the popup stays until it is closed", .{});
+                break :grab false;
+            };
+            // A grabbing popup on a popup that took no grab is a protocol
+            // error (xdg-shell.xml, xdg_popup.grab).
+            switch (parent.role) {
+                .popup => |role| if (!role.grabbed) {
+                    std.log.warn("wayland: the parent popup holds no grab; this one takes none either", .{});
+                    break :grab false;
+                },
+                .toplevel, .layer => {},
+            }
+            // Before the first commit, because a grab on a mapped popup is
+            // the invalid_grab protocol error (xdg_popup.error).
+            popup.grab(seat.seat, seat.press_serial);
+            break :grab true;
+        };
+
+        const scaling: Scaling = .init(connection, surface);
+
+        return .{
+            .connection = connection,
+            .surface = surface,
+            .role = .{ .popup = .{
+                .xdg_surface = xdg_surface,
+                .popup = popup,
+                .grabbed = grabbed,
+            } },
+            .viewport = scaling.viewport,
+            .fractional_scale = scaling.fractional_scale,
+            .preferred = options.size,
+            .logical = options.size,
+            .pending_logical = options.size,
+        };
+    }
+
     pub fn pollEvents(self: *Platform) void {
         self.pump(.{ .timeout = 0 }, &.{});
     }
@@ -536,6 +616,28 @@ fn anchorBits(edges: window.Edges) zwlr.ZwlrLayerSurfaceV1.Anchor {
     return @fromBackingInt(bits);
 }
 
+// The positioner's anchor and gravity are two enums with the same members,
+// and both call the centre `none` (xdg-shell.xml, xdg_positioner).
+fn positionerPlacement(comptime T: type, placement: window.Placement) T {
+    return switch (placement) {
+        .centre => .none,
+        inline else => |named| @field(T, @tagName(named)),
+    };
+}
+
+// A bitfield carried as an enum of its named bits, like the anchor above.
+fn adjustmentBits(adjustment: window.PopupAdjustment) xdg.Positioner.ConstraintAdjustment {
+    const Bits = xdg.Positioner.ConstraintAdjustment;
+    var bits: u32 = 0;
+    if (adjustment.slide_x) bits |= @backingInt(Bits.slide_x);
+    if (adjustment.slide_y) bits |= @backingInt(Bits.slide_y);
+    if (adjustment.flip_x) bits |= @backingInt(Bits.flip_x);
+    if (adjustment.flip_y) bits |= @backingInt(Bits.flip_y);
+    if (adjustment.resize_x) bits |= @backingInt(Bits.resize_x);
+    if (adjustment.resize_y) bits |= @backingInt(Bits.resize_y);
+    return @fromBackingInt(bits);
+}
+
 // `on_demand` entered the protocol at version 4
 // (zwlr_layer_surface_v1.keyboard_interactivity), and a value the compositor
 // does not know is the invalid_keyboard_interactivity protocol error. Against
@@ -594,6 +696,13 @@ const Role = union(enum) {
         decoration: ?*zxdg.ToplevelDecorationV1,
     },
     layer: *zwlr.ZwlrLayerSurfaceV1,
+    popup: struct {
+        xdg_surface: *xdg.Surface,
+        popup: *xdg.Popup,
+        // Whether it asked for an explicit grab, which a popup opened on it
+        // needs before it may ask for one.
+        grabbed: bool,
+    },
 };
 
 pub const Window = struct {
@@ -644,6 +753,10 @@ pub const Window = struct {
                 role.xdg_surface.destroy();
             },
             .layer => |layer_surface| layer_surface.destroy(),
+            .popup => |role| {
+                role.popup.destroy();
+                role.xdg_surface.destroy();
+            },
         }
         self.surface.destroy();
         self.* = undefined;
@@ -673,6 +786,10 @@ pub const Window = struct {
                     role.toplevel.setListener(*Window, onToplevel, self);
                 },
                 .layer => |layer_surface| layer_surface.setListener(*Window, onLayerSurface, self),
+                .popup => |role| {
+                    role.xdg_surface.setListener(*Window, onXdgSurface, self);
+                    role.popup.setListener(*Window, onPopup, self);
+                },
             }
             if (self.fractional_scale) |scale| scale.setListener(*Window, onFractionalScale, self);
             self.listening = true;
@@ -705,9 +822,22 @@ pub const Window = struct {
     pub fn setFullscreen(self: *Window, fullscreen: bool) void {
         switch (self.role) {
             .toplevel => |role| if (fullscreen) role.toplevel.setFullscreen(null) else role.toplevel.unsetFullscreen(),
-            // Its extent is its anchors and its size, and the protocol has no
-            // request that overrides them.
-            .layer => {},
+            // A layer surface's extent is its anchors and its size, and a
+            // popup's is its positioner's. Neither protocol has a request
+            // that overrides them.
+            .layer, .popup => {},
+        }
+    }
+
+    pub fn setKeyboardFocus(self: *Window, focus: window.KeyboardFocus) void {
+        switch (self.role) {
+            .layer => |layer_surface| {
+                layer_surface.setKeyboardInteractivity(keyboardInteractivity(layer_surface, focus));
+                // Before captureInput the surface has not had its first
+                // commit, and the state goes with that one.
+                if (self.listening) self.surface.commit();
+            },
+            .toplevel, .popup => {},
         }
     }
 
@@ -786,6 +916,7 @@ pub const Window = struct {
             switch (self.role) {
                 .toplevel => |role| role.xdg_surface.ackConfigure(configure),
                 .layer => |layer_surface| layer_surface.ackConfigure(configure),
+                .popup => |role| role.xdg_surface.ackConfigure(configure),
             }
             self.configured = true;
         }
@@ -850,6 +981,34 @@ fn onLayerSurface(
         // The output went away or the user dismissed the surface, and the
         // compositor ignores it from here on (zwlr_layer_surface_v1.closed).
         .closed => self.closed = true,
+    }
+}
+
+fn onPopup(_: *xdg.Popup, event: xdg.Popup.Event, self: *Window) void {
+    switch (event) {
+        .configure => |configure| {
+            // Applied with the xdg_surface.configure that closes the sequence,
+            // as a toplevel's is. The position is where the compositor put
+            // the popup, relative to its parent, and nothing here draws by it
+            // (xdg-shell.xml, xdg_popup.configure). The size is the window
+            // geometry's, which is the whole surface because nothing here
+            // sets one. A non-positive size is not in the protocol and falls
+            // back to the one asked for.
+            // The viewport takes a signed destination, so the fallback is
+            // held to the same ceiling as what the compositor can send.
+            const largest = std.math.maxInt(i32);
+            const width: u32 = if (configure.width > 0) @intCast(configure.width) else self.preferred.width;
+            const height: u32 = if (configure.height > 0) @intCast(configure.height) else self.preferred.height;
+            self.pending_logical = .{
+                .width = std.math.clamp(width, 1, largest),
+                .height = std.math.clamp(height, 1, largest),
+            };
+        },
+        // Dismissed by the compositor and already unmapped, and the client is
+        // to destroy it (xdg_popup.popup_done).
+        .popup_done => self.closed = true,
+        // Only in answer to xdg_popup.reposition, which nothing here sends.
+        .repositioned => {},
     }
 }
 

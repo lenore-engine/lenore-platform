@@ -141,6 +141,69 @@ pub const LayerOptions = struct {
     }
 };
 
+// A point of a rectangle, or the direction from a point a popup extends in:
+// the centre, the middle of an edge, or a corner (xdg-shell.xml,
+// xdg_positioner.set_anchor and set_gravity, where `none` is the centre).
+pub const Placement = enum { centre, top, bottom, left, right, top_left, bottom_left, top_right, bottom_right };
+
+// What the compositor may do to a popup that would not fit where it was put,
+// such as partly off the output. Combined, they apply in the order flip,
+// slide, resize (xdg-shell.xml, xdg_positioner.constraint_adjustment).
+pub const PopupAdjustment = packed struct {
+    // Moved along the axis until it fits.
+    slide_x: bool = false,
+    slide_y: bool = false,
+    // Anchor and gravity mirrored on the axis, kept only if that fits.
+    flip_x: bool = false,
+    flip_y: bool = false,
+    // Shrunk on the axis. The new size arrives as SurfaceMetrics.
+    resize_x: bool = false,
+    resize_y: bool = false,
+};
+
+// A rectangle of the parent, in its logical units from its top left corner.
+pub const PopupAnchor = struct {
+    x: i32,
+    y: i32,
+    width: u31,
+    height: u31,
+};
+
+// What a popup is opened with: a rectangle of its parent, the point of that
+// rectangle it hangs from, and which way from that point it extends
+// (xdg-shell.xml, xdg_positioner). Where it lands is the compositor's answer,
+// and only the size comes back.
+pub const PopupOptions = struct {
+    rect: PopupAnchor,
+    anchor: Placement,
+    gravity: Placement,
+    // Logical size. Neither axis may be zero.
+    size: Extent2D,
+    // Logical units added to the position the rule gives.
+    offset: [2]i32 = .{ 0, 0 },
+    adjustment: PopupAdjustment = .{ .slide_x = true, .slide_y = true },
+    // An explicit grab: the user dismisses the popup by clicking outside the
+    // process's surfaces or by the keyboard, a click on another of them is
+    // delivered to it as usual, and the popup holds the keyboard until then
+    // (xdg-shell.xml, xdg_popup.grab). It quotes the serial of the last
+    // button or key press on the seat, so it is to be asked for in answer to
+    // one. A compositor that refuses it dismisses the popup at once, which
+    // arrives as `shouldClose`.
+    grab: bool = true,
+
+    // A protocol error ends the connection for every surface of the process,
+    // so what would raise one is refused here instead. A zero size is
+    // invalid_input (xdg-shell.xml, xdg_positioner.set_size). A zero side of
+    // the rectangle leaves the positioner incomplete, which is
+    // invalid_positioner (xdg_positioner), and smithay 0.7 already answers
+    // the set_anchor_rect itself with invalid_input
+    // (src/wayland/shell/xdg/handlers/positioner.rs).
+    pub fn validate(self: PopupOptions) error{InvalidPopupSize}!void {
+        if (self.size.width == 0 or self.size.height == 0) return error.InvalidPopupSize;
+        if (self.rect.width == 0 or self.rect.height == 0) return error.InvalidPopupSize;
+    }
+};
+
 // `disabled` is pointer capture: the cursor is hidden and its position becomes
 // unbounded, which is what gameplay camera control reads.
 pub const CursorMode = enum { normal, disabled };
@@ -152,6 +215,10 @@ pub const CreateLayerSurfaceError = error{
     // desktop that draws its own panels.
     LayerShellUnavailable,
     InvalidLayerSize,
+    WindowCreationFailed,
+};
+pub const CreatePopupError = error{
+    InvalidPopupSize,
     WindowCreationFailed,
 };
 pub const CursorModeError = error{CursorModeUnavailable};
@@ -207,6 +274,22 @@ pub const Platform = struct {
     pub fn createLayerSurface(self: *Platform, options: LayerOptions) CreateLayerSurfaceError!Window {
         try options.validate();
         return .{ .impl = try self.impl.createLayerSurface(options) };
+    }
+
+    // A short-lived surface placed against `parent`: a menu, a panel opened
+    // from a bar. The parent is a window, a layer surface or another popup,
+    // and has been shown.
+    //
+    // It is a Window like the others. The compositor ends it by dismissing
+    // it, which is `shouldClose`, and the caller ends it with `deinit`. A
+    // popup goes before its parent, and of two popups on one parent the
+    // later goes first (xdg-shell.xml, xdg_popup.destroy).
+    //
+    // Only a backend whose desktop has such a thing declares this, so calling
+    // it on another target does not compile.
+    pub fn createPopup(self: *Platform, parent: *Window, options: PopupOptions) CreatePopupError!Window {
+        try options.validate();
+        return .{ .impl = try self.impl.createPopup(&parent.impl, options) };
     }
 
     // Drains pending events into the ring. Returns without waiting.
@@ -303,6 +386,27 @@ pub const Window = struct {
     // never an exclusive mode change of the display.
     pub fn setFullscreen(self: *Window, fullscreen: bool) void {
         self.impl.setFullscreen(fullscreen);
+    }
+
+    // Changes whether a layer surface takes the keyboard, which
+    // `LayerOptions.keyboard` set when it was created
+    // (wlr-layer-shell-unstable-v1.xml,
+    // zwlr_layer_surface_v1.set_keyboard_interactivity).
+    //
+    // The state is double-buffered, and this commits it at once rather than
+    // with the next frame, so it is in effect for whatever is asked of the
+    // compositor after it. A popup's grab is the reason: niri 26.04 gave the
+    // keyboard to a grabbing popup of a layer surface while the surface was
+    // `on_demand`, and not while it was `none` (measured). The commit also
+    // carries anything else pending on the
+    // surface, such as the size of a configure whose frame has not been drawn
+    // yet, which then shows the old picture at the new size until it is.
+    //
+    // A window or a popup has no such state, and ignores this. Only a backend
+    // whose desktop has layer surfaces declares it, so calling it on another
+    // target does not compile.
+    pub fn setKeyboardFocus(self: *Window, focus: KeyboardFocus) void {
+        self.impl.setKeyboardFocus(focus);
     }
 
     // The clipboard's text, copied into `buffer`.

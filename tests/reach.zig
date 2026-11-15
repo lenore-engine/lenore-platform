@@ -17,6 +17,8 @@ test "the window-facing surface is compiled" {
     _ = &platform.Platform.createWindow;
     if (comptime @import("builtin").target.os.tag == .linux) {
         _ = &platform.Platform.createLayerSurface;
+        _ = &platform.Platform.createPopup;
+        _ = &platform.Window.setKeyboardFocus;
         _ = &platform.Platform.waitEventsWith;
     }
     _ = &platform.Platform.pollEvents;

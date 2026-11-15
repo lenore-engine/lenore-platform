@@ -25,12 +25,17 @@ pub const Margins = window.Margins;
 pub const ExclusiveZone = window.ExclusiveZone;
 pub const KeyboardFocus = window.KeyboardFocus;
 pub const LayerOptions = window.LayerOptions;
+pub const Placement = window.Placement;
+pub const PopupAdjustment = window.PopupAdjustment;
+pub const PopupAnchor = window.PopupAnchor;
+pub const PopupOptions = window.PopupOptions;
 pub const WaitSource = window.WaitSource;
 pub const max_wait_sources = window.max_wait_sources;
 pub const CursorMode = window.CursorMode;
 pub const InitError = window.InitError;
 pub const CreateWindowError = window.CreateWindowError;
 pub const CreateLayerSurfaceError = window.CreateLayerSurfaceError;
+pub const CreatePopupError = window.CreatePopupError;
 pub const CursorModeError = window.CursorModeError;
 pub const ClipboardError = window.ClipboardError;
 

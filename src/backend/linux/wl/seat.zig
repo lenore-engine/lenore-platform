@@ -60,6 +60,17 @@ pub const Seat = struct {
     // program the user was working in from one that was not.
     input_serial: u32 = 0,
 
+    // The serial of the last button or key press. A popup's grab quotes the
+    // serial of the user action it answers (xdg-shell.xml, xdg_popup.grab),
+    // and that is the press rather than a release or an enter after it. A
+    // compositor may hold it to that: smithay 0.7.0 starts the pointer's
+    // implicit grab with the press's serial (src/input/pointer/grab.rs,
+    // DefaultGrab::button), and anvil, its example compositor, dismisses a
+    // popup whose serial is not the one that started a grab still held
+    // (anvil/src/shell/xdg.rs, XdgShellHandler::grab). Zero until the first
+    // press.
+    press_serial: u32 = 0,
+
     frame: Frame = .{},
     repeat: Repeat = .{},
 
@@ -287,6 +298,7 @@ pub const Seat = struct {
             },
             .button => |button| {
                 self.input_serial = button.serial;
+                if (button.state == @backingInt(wl.Pointer.ButtonState.pressed)) self.press_serial = button.serial;
                 self.reportButton(button.button, button.state);
             },
             .axis => |axis| {
@@ -455,6 +467,7 @@ pub const Seat = struct {
             },
             .key => |key| {
                 self.input_serial = key.serial;
+                if (key.state == @backingInt(wl.Keyboard.KeyState.pressed)) self.press_serial = key.serial;
                 self.reportKey(key.key, key.state);
             },
             .modifiers => |modifiers| {
