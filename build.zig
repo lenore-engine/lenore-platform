@@ -12,6 +12,8 @@ const protocol_inputs = [_][]const u8{
     "xdg-decoration-unstable-v1.xml",
     "pointer-constraints-unstable-v1.xml",
     "relative-pointer-unstable-v1.xml",
+    "wlr-layer-shell-unstable-v1.xml",
+    "ext-workspace-v1.xml",
 };
 
 pub fn build(b: *std.Build) void {

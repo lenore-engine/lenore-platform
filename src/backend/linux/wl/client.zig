@@ -258,14 +258,6 @@ pub fn flush(display: *wl.Display) (ConnectionError || error{WouldBlock})!void {
     };
 }
 
-// Blocks until at least one event has been dispatched. Returns the number
-// dispatched.
-pub fn dispatch(display: *wl.Display) ConnectionError!u32 {
-    const count = wl_display_dispatch(display);
-    if (count < 0) return error.ConnectionLost;
-    return @intCast(count);
-}
-
 // Dispatches what has already been read, without touching the socket.
 pub fn dispatchPending(display: *wl.Display) ConnectionError!u32 {
     const count = wl_display_dispatch_pending(display);
@@ -273,18 +265,32 @@ pub fn dispatchPending(display: *wl.Display) ConnectionError!u32 {
     return @intCast(count);
 }
 
-// Dispatches for at most `timeout_ns`. The timeout is a duration, not a
-// deadline: measured against wayland 1.26.0, a 250 ms timeout on an idle
-// connection returns after 250 ms, and a zero timeout returns immediately after
-// draining whatever was readable.
-pub fn dispatchTimeout(display: *wl.Display, timeout_ns: u64) ConnectionError!u32 {
-    const timeout: std.c.timespec = .{
-        .sec = @intCast(timeout_ns / std.time.ns_per_s),
-        .nsec = @intCast(timeout_ns % std.time.ns_per_s),
-    };
-    const count = wl_display_dispatch_timeout(display, &timeout);
-    if (count < 0) return error.ConnectionLost;
-    return @intCast(count);
+// The descriptor the connection reads from, for a wait that also watches
+// others. It is polled and never read directly: `prepareRead` and `readEvents`
+// are what read it.
+pub fn descriptor(display: *wl.Display) std.posix.fd_t {
+    return wl_display_get_fd(display);
+}
+
+// Announces that this thread is about to wait on the descriptor and read it.
+// False means events are already queued, to be dispatched before asking again.
+//
+// Between a true answer and `readEvents` or `cancelRead`, no other thread
+// reads the socket and queues events for this one behind its back, which is
+// what makes sleeping on the descriptor free of the race where the driver's
+// own thread has emptied it (wayland-client.c, wl_display_prepare_read_queue).
+// A true answer is owed exactly one of the two calls.
+pub fn prepareRead(display: *wl.Display) bool {
+    return wl_display_prepare_read(display) == 0;
+}
+
+// Reads what the socket holds into the queues, without dispatching it.
+pub fn readEvents(display: *wl.Display) ConnectionError!void {
+    if (wl_display_read_events(display) < 0) return error.ConnectionLost;
+}
+
+pub fn cancelRead(display: *wl.Display) void {
+    wl_display_cancel_read(display);
 }
 
 // Sends everything queued and blocks until the compositor has answered all of
@@ -327,10 +333,12 @@ pub fn failure(display: *wl.Display) Failure {
 extern fn wl_display_connect(name: ?[*:0]const u8) ?*wl.Display;
 extern fn wl_display_disconnect(display: *wl.Display) void;
 extern fn wl_display_flush(display: *wl.Display) c_int;
-extern fn wl_display_dispatch(display: *wl.Display) c_int;
 extern fn wl_display_dispatch_pending(display: *wl.Display) c_int;
-extern fn wl_display_dispatch_timeout(display: *wl.Display, timeout: *const std.c.timespec) c_int;
 extern fn wl_display_roundtrip(display: *wl.Display) c_int;
+extern fn wl_display_get_fd(display: *wl.Display) c_int;
+extern fn wl_display_prepare_read(display: *wl.Display) c_int;
+extern fn wl_display_read_events(display: *wl.Display) c_int;
+extern fn wl_display_cancel_read(display: *wl.Display) void;
 extern fn wl_display_get_error(display: *wl.Display) c_int;
 extern fn wl_display_get_protocol_error(
     display: *wl.Display,

@@ -15,6 +15,10 @@ test "the window-facing surface is compiled" {
     _ = &platform.Platform.deinit;
     _ = &platform.Platform.nativeDisplay;
     _ = &platform.Platform.createWindow;
+    if (comptime @import("builtin").target.os.tag == .linux) {
+        _ = &platform.Platform.createLayerSurface;
+        _ = &platform.Platform.waitEventsWith;
+    }
     _ = &platform.Platform.pollEvents;
     _ = &platform.Platform.waitEvents;
     _ = &platform.Platform.waitEventsTimeout;

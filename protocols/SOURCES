@@ -13,6 +13,10 @@ Each file keeps its own upstream copyright header.
   xdg-decoration-unstable-v1.xml       wayland-protocols 1.49  unstable/xdg-decoration/
   pointer-constraints-unstable-v1.xml  wayland-protocols 1.49  unstable/pointer-constraints/
   relative-pointer-unstable-v1.xml     wayland-protocols 1.49  unstable/relative-pointer/
+  ext-workspace-v1.xml                 wayland-protocols 1.49  staging/ext-workspace/
+  wlr-layer-shell-unstable-v1.xml      interface version 5; no host package ships it.
+                                       Taken from noctalia 493367407, protocols/
+                                       (md5 fdd485279e7bbe497f8155b7563a1a76)
 
 Re-check against the host packages with:
 
@@ -20,7 +24,7 @@ Re-check against the host packages with:
   md5sum protocols/*.xml
   md5sum /usr/share/wayland/wayland.xml \
          /usr/share/wayland-protocols/stable/{xdg-shell/xdg-shell,viewporter/viewporter}.xml \
-         /usr/share/wayland-protocols/staging/{cursor-shape/cursor-shape-v1,fractional-scale/fractional-scale-v1}.xml \
+         /usr/share/wayland-protocols/staging/{cursor-shape/cursor-shape-v1,fractional-scale/fractional-scale-v1,ext-workspace/ext-workspace-v1}.xml \
          /usr/share/wayland-protocols/unstable/{xdg-decoration/xdg-decoration-unstable-v1,pointer-constraints/pointer-constraints-unstable-v1,relative-pointer/relative-pointer-unstable-v1}.xml
 
 wayland.xml is vendored for its interface definitions only. Its tables are

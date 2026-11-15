@@ -19,9 +19,18 @@ pub const Window = window.Window;
 pub const NativeHandles = window.NativeHandles;
 pub const NativeDisplay = window.NativeDisplay;
 pub const WindowOptions = window.WindowOptions;
+pub const Layer = window.Layer;
+pub const Edges = window.Edges;
+pub const Margins = window.Margins;
+pub const ExclusiveZone = window.ExclusiveZone;
+pub const KeyboardFocus = window.KeyboardFocus;
+pub const LayerOptions = window.LayerOptions;
+pub const WaitSource = window.WaitSource;
+pub const max_wait_sources = window.max_wait_sources;
 pub const CursorMode = window.CursorMode;
 pub const InitError = window.InitError;
 pub const CreateWindowError = window.CreateWindowError;
+pub const CreateLayerSurfaceError = window.CreateLayerSurfaceError;
 pub const CursorModeError = window.CursorModeError;
 pub const ClipboardError = window.ClipboardError;
 
@@ -50,6 +59,21 @@ pub const FocusEvent = events.FocusEvent;
 pub const SurfaceMetrics = events.SurfaceMetrics;
 pub const Payload = events.Payload;
 pub const Event = events.Event;
+
+// The Wayland transport itself, for an application that speaks a protocol this
+// module has no contract for: a desktop shell reading the compositor's
+// workspaces. What the display is cast from is `NativeDisplay.wayland`, and a
+// second registry on it is the application's own. Its events are dispatched by
+// `Platform`'s pump along with everything else, and its proxies are destroyed
+// before the platform is.
+//
+// Empty elsewhere, so naming it on another target fails to compile where it is
+// used.
+pub const wayland = if (@import("builtin").target.os.tag == .linux) struct {
+    pub const client = @import("backend/linux/wl/client.zig");
+    pub const core = @import("backend/linux/wl/protocol/wayland.zig");
+    pub const ext_workspace = @import("backend/linux/wl/protocol/ext_workspace_v1.zig");
+} else struct {};
 
 pub const AudioOutput = @import("audio.zig").Output;
 pub const AudioFormat = @import("audio.zig").Format;

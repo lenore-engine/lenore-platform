@@ -1,3 +1,4 @@
+const std = @import("std");
 const backend = @import("backend/select.zig").active;
 const Extent2D = @import("types.zig").Extent2D;
 const Input = @import("input.zig").Input;
@@ -54,12 +55,105 @@ pub const WindowOptions = struct {
     app_id: [:0]const u8,
 };
 
+// Where a layer surface sits in the output's stack, bottom-most first. Ordinary
+// windows are typically drawn between `bottom` and `top`
+// (wlr-layer-shell-unstable-v1.xml, zwlr_layer_shell_v1.layer).
+pub const Layer = enum { background, bottom, top, overlay };
+
+// The output edges a layer surface is attached to.
+//
+// Two orthogonal edges name a corner. One edge centres the surface along it,
+// and none centres it on the output (zwlr_layer_surface_v1.set_anchor).
+pub const Edges = packed struct {
+    top: bool = false,
+    bottom: bool = false,
+    left: bool = false,
+    right: bool = false,
+};
+
+// Distances from the anchored edges, in logical units. A margin on an edge the
+// surface is not anchored to has no effect (zwlr_layer_surface_v1.set_margin).
+pub const Margins = struct {
+    top: i32 = 0,
+    right: i32 = 0,
+    bottom: i32 = 0,
+    left: i32 = 0,
+};
+
+// How a layer surface shares the output with whatever else wants its edge
+// (zwlr_layer_surface_v1.set_exclusive_zone).
+//
+// A union rather than the protocol's signed integer, where zero and minus one
+// are two different requests and every positive value is a third.
+pub const ExclusiveZone = union(enum) {
+    // Moved so that it does not cover a surface that reserved space. A
+    // notification.
+    yield,
+    // Keeps this many logical units from the anchored edge clear of ordinary
+    // windows, margin included. A bar. The compositor honours it only for a
+    // surface anchored to one edge, or to one edge and both edges
+    // perpendicular to it.
+    reserve: u31,
+    // Neither moved nor reserving: extends to the edges it is anchored to,
+    // under or over whatever reserved them. A wallpaper.
+    ignore,
+};
+
+// Whether a layer surface takes the keyboard
+// (zwlr_layer_surface_v1.keyboard_interactivity).
+pub const KeyboardFocus = enum {
+    // Never focused. Pointer events still arrive.
+    none,
+    // On `top` and `overlay`, holds the keyboard for as long as it is the
+    // top-most surface asking. On the two layers below, the compositor may
+    // treat it like a window. A launcher or a password prompt.
+    exclusive,
+    // Focused and unfocused the way a window is.
+    on_demand,
+};
+
+// What a layer surface is opened with.
+//
+// It lands on the output the compositor chooses, which the protocol describes
+// as generally the one the user most recently interacted with
+// (zwlr_layer_shell_v1.get_layer_surface).
+pub const LayerOptions = struct {
+    layer: Layer,
+    // What the surface is for, such as "bar" or "launcher".
+    namespace: [:0]const u8,
+    anchor: Edges,
+    // Logical size. Zero on an axis leaves that axis to the compositor and
+    // requires both edges of the axis to be anchored; the assigned size
+    // arrives as the first SurfaceMetrics, as a window's does.
+    size: Extent2D,
+    exclusive: ExclusiveZone = .yield,
+    margin: Margins = .{},
+    keyboard: KeyboardFocus = .none,
+
+    // A zero axis without both of its edges is a protocol error
+    // (zwlr_layer_surface_v1.set_size), and a protocol error ends the
+    // connection for every surface of the process. Refused here instead.
+    pub fn validate(self: LayerOptions) error{InvalidLayerSize}!void {
+        if (self.size.width == 0 and !(self.anchor.left and self.anchor.right))
+            return error.InvalidLayerSize;
+        if (self.size.height == 0 and !(self.anchor.top and self.anchor.bottom))
+            return error.InvalidLayerSize;
+    }
+};
+
 // `disabled` is pointer capture: the cursor is hidden and its position becomes
 // unbounded, which is what gameplay camera control reads.
 pub const CursorMode = enum { normal, disabled };
 
 pub const InitError = error{PlatformUnavailable};
 pub const CreateWindowError = error{WindowCreationFailed};
+pub const CreateLayerSurfaceError = error{
+    // The compositor does not offer the layer shell. An ordinary answer on a
+    // desktop that draws its own panels.
+    LayerShellUnavailable,
+    InvalidLayerSize,
+    WindowCreationFailed,
+};
 pub const CursorModeError = error{CursorModeUnavailable};
 
 pub const ClipboardError = error{
@@ -101,6 +195,20 @@ pub const Platform = struct {
         return .{ .impl = try self.impl.createWindow(options) };
     }
 
+    // A surface the compositor places as part of the desktop rather than as a
+    // window: a bar, a launcher, a notification.
+    //
+    // It is a Window. Events, metrics, native handles and the clipboard are a
+    // surface's and do not depend on its role. `setFullscreen` is the one
+    // method that names a role, and a layer surface ignores it.
+    //
+    // Only a backend whose desktop has such a thing declares this, so calling
+    // it on another target does not compile.
+    pub fn createLayerSurface(self: *Platform, options: LayerOptions) CreateLayerSurfaceError!Window {
+        try options.validate();
+        return .{ .impl = try self.impl.createLayerSurface(options) };
+    }
+
     // Drains pending events into the ring. Returns without waiting.
     pub fn pollEvents(self: *Platform) void {
         self.impl.pollEvents();
@@ -116,6 +224,42 @@ pub const Platform = struct {
     pub fn waitEventsTimeout(self: *Platform, seconds: f64) void {
         self.impl.waitEventsTimeout(seconds);
     }
+
+    // The same sleep, ended as well by any of the application's own
+    // descriptors becoming ready: a socket to a service, a pipe from a child.
+    // An application that has such a thing must not sleep anywhere else, or
+    // one of the two goes unanswered while it waits on the other.
+    //
+    // `seconds` is the longest the wait may last, and null is no limit. Each
+    // source's `ready` says on return what woke it, and all of them are clear
+    // when it was the platform's own events or the time.
+    //
+    // At most `max_wait_sources`. Only a backend whose system waits on
+    // descriptors declares this, so calling it on another target does not
+    // compile.
+    pub fn waitEventsWith(self: *Platform, seconds: ?f64, sources: []WaitSource) void {
+        self.impl.waitEventsWith(seconds, sources);
+    }
+};
+
+// A handful: a shell holds two buses and a socket or two of its own.
+pub const max_wait_sources = 8;
+
+pub const WaitSource = struct {
+    fd: std.posix.fd_t,
+    read: bool = true,
+    // For a descriptor with bytes waiting to be sent, until they are.
+    write: bool = false,
+    // Written by the wait.
+    ready: Ready = .{},
+
+    pub const Ready = struct {
+        read: bool = false,
+        write: bool = false,
+        // The far end is gone or the descriptor is not one. Reported whether
+        // or not it was asked for.
+        closed: bool = false,
+    };
 };
 
 // A window has no size until the first SurfaceMetrics event. Create, capture

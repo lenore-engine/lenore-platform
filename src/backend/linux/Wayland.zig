@@ -1,4 +1,5 @@
 const std = @import("std");
+const linux = std.os.linux;
 const window = @import("../../window.zig");
 const Input = @import("../../input.zig").Input;
 const Extent2D = @import("../../types.zig").Extent2D;
@@ -12,13 +13,14 @@ const wp_fractional_scale = @import("wl/protocol/fractional_scale_v1.zig");
 const zwp_constraints = @import("wl/protocol/pointer_constraints_unstable_v1.zig");
 const zwp_relative = @import("wl/protocol/relative_pointer_unstable_v1.zig");
 const wp_cursor = @import("wl/protocol/cursor_shape_v1.zig");
+const zwlr = @import("wl/protocol/wlr_layer_shell_unstable_v1.zig");
 const seat_module = @import("wl/seat.zig");
 const wl_posix = @import("wl/posix.zig");
 
 // Native Wayland backend.
 //
-// A connection, its toplevels, and one seat. The configure sequence turns into
-// SurfaceMetrics here; everything a person operates lives in wl/seat.zig, which
+// A connection, its surfaces, and one seat. A surface is a toplevel or a layer
+// surface, and either way its configure sequence turns into SurfaceMetrics here; everything a person operates lives in wl/seat.zig, which
 // routes by surface back into the window that owns it.
 //
 // Two lifetimes decide the shape of everything below, and both come from the
@@ -64,6 +66,7 @@ pub const Connection = struct {
     relative_pointers: ?*zwp_relative.RelativePointerManagerV1 = null,
     cursor_shapes: ?*wp_cursor.CursorShapeManagerV1 = null,
     data_devices: ?*wl.DataDeviceManager = null,
+    layer_shell: ?*zwlr.ZwlrLayerShellV1 = null,
 
     // Bound during the registry sweep, then made into the seat below. The two
     // are separate because a seat listener needs the address the seat will keep
@@ -185,6 +188,7 @@ fn onRegistry(_: *wl.Registry, event: wl.Registry.Event, connection: *Connection
                 interface,
                 global.version,
             );
+            connection.bindGlobal(zwlr.ZwlrLayerShellV1, &connection.layer_shell, global.name, interface, global.version);
         },
         // Nothing bound here is ever removed by a compositor in practice, and
         // reacting would mean tearing down a live window. A global that goes
@@ -264,6 +268,14 @@ pub const Platform = struct {
     pub fn deinit(self: *Platform) void {
         const connection = self.connection;
         if (connection.seat) |*seat| seat.deinit();
+        // The same versioned-destructor shape as the compositor below:
+        // zwlr_layer_shell_v1.destroy exists from version 3.
+        if (connection.layer_shell) |layer_shell| {
+            if (layer_shell.proxy().version() >= zwlr.ZwlrLayerShellV1.since.destroy)
+                layer_shell.destroy()
+            else
+                layer_shell.proxy().destroy();
+        }
         if (connection.cursor_shapes) |shapes| shapes.destroy();
         if (connection.relative_pointers) |relative| relative.destroy();
         if (connection.constraints) |constraints| constraints.destroy();
@@ -311,64 +323,134 @@ pub const Platform = struct {
         const decoration = decorate(connection, toplevel);
         errdefer if (decoration) |d| d.destroy();
 
-        // Created together or not at all, which init already guaranteed.
-        const fractional_scale = if (connection.fractional_scales) |manager|
-            manager.getFractionalScale(surface) catch null
-        else
-            null;
-        errdefer if (fractional_scale) |scale| scale.destroy();
-
-        const viewport = if (fractional_scale != null)
-            if (connection.viewporter) |viewporter| viewporter.getViewport(surface) catch null else null
-        else
-            null;
+        const scaling: Scaling = .init(connection, surface);
 
         return .{
             .connection = connection,
             .surface = surface,
-            .xdg_surface = xdg_surface,
-            .toplevel = toplevel,
-            .decoration = decoration,
-            .viewport = viewport,
-            .fractional_scale = fractional_scale,
+            .role = .{ .toplevel = .{
+                .xdg_surface = xdg_surface,
+                .toplevel = toplevel,
+                .decoration = decoration,
+            } },
+            .viewport = scaling.viewport,
+            .fractional_scale = scaling.fractional_scale,
             .preferred = preferred,
             .logical = preferred,
             .pending_logical = preferred,
         };
     }
 
+    pub fn createLayerSurface(
+        self: *Platform,
+        options: window.LayerOptions,
+    ) window.CreateLayerSurfaceError!Window {
+        const connection = self.connection;
+        const compositor = connection.compositor orelse return error.WindowCreationFailed;
+        const layer_shell = connection.layer_shell orelse return error.LayerShellUnavailable;
+
+        const surface = compositor.createSurface() catch return error.WindowCreationFailed;
+        errdefer surface.destroy();
+
+        // Null output: the compositor chooses
+        // (wlr-layer-shell-unstable-v1.xml, zwlr_layer_shell_v1.get_layer_surface).
+        const layer_surface = layer_shell.getLayerSurface(surface, null, switch (options.layer) {
+            .background => .background,
+            .bottom => .bottom,
+            .top => .top,
+            .overlay => .overlay,
+        }, options.namespace) catch return error.WindowCreationFailed;
+        errdefer layer_surface.destroy();
+
+        // All of this is double-buffered state, applied by the commit in
+        // captureInput that asks for the first configure.
+        layer_surface.setSize(options.size.width, options.size.height);
+        layer_surface.setAnchor(anchorBits(options.anchor));
+        layer_surface.setExclusiveZone(switch (options.exclusive) {
+            .yield => 0,
+            .reserve => |distance| distance,
+            .ignore => -1,
+        });
+        layer_surface.setMargin(
+            options.margin.top,
+            options.margin.right,
+            options.margin.bottom,
+            options.margin.left,
+        );
+        layer_surface.setKeyboardInteractivity(keyboardInteractivity(layer_surface, options.keyboard));
+
+        const scaling: Scaling = .init(connection, surface);
+
+        return .{
+            .connection = connection,
+            .surface = surface,
+            .role = .{ .layer = layer_surface },
+            .viewport = scaling.viewport,
+            .fractional_scale = scaling.fractional_scale,
+            .preferred = options.size,
+            .logical = options.size,
+            .pending_logical = options.size,
+        };
+    }
+
     pub fn pollEvents(self: *Platform) void {
-        self.pump(.{ .timeout = 0 });
+        self.pump(.{ .timeout = 0 }, &.{});
     }
 
     pub fn waitEvents(self: *Platform) void {
-        self.pump(.blocking);
+        self.pump(.blocking, &.{});
+    }
+
+    pub fn waitEventsWith(self: *Platform, seconds: ?f64, sources: []window.WaitSource) void {
+        self.pump(if (seconds) |requested| timeoutOf(requested) else .blocking, sources);
     }
 
     pub fn waitEventsTimeout(self: *Platform, seconds: f64) void {
-        // A non-positive or non-finite request is a drain, not a wait. NaN
-        // compares false against everything and lands here too.
-        if (!(seconds > 0)) return self.pollEvents();
-
-        const requested = seconds * std.time.ns_per_s;
-        const ceiling: f64 = @floatFromInt(std.time.ns_per_hour);
-        self.pump(.{ .timeout = @intFromFloat(@min(requested, ceiling)) });
+        self.pump(timeoutOf(seconds), &.{});
     }
 
     const Pump = union(enum) { blocking, timeout: u64 };
 
-    fn pump(self: *Platform, mode: Pump) void {
+    fn timeoutOf(seconds: f64) Pump {
+        // A non-positive or non-finite request is a drain, not a wait. NaN
+        // compares false against everything and lands here too.
+        if (!(seconds > 0)) return .{ .timeout = 0 };
+
+        const requested = seconds * std.time.ns_per_s;
+        const ceiling: f64 = @floatFromInt(std.time.ns_per_hour);
+        return .{ .timeout = @intFromFloat(@min(requested, ceiling)) };
+    }
+
+    // One wait and one dispatch. It returns when the compositor has sent
+    // something, when one of `sources` is ready, or when the time is up,
+    // whichever is first.
+    fn pump(self: *Platform, mode: Pump, sources: []window.WaitSource) void {
+        std.debug.assert(sources.len <= window.max_wait_sources);
+        for (sources) |*source| source.ready = .{};
+
         const connection = self.connection;
         if (connection.lost) return;
+        const display = connection.display;
 
-        // Requests are buffered until something sends them, and a dispatch that
-        // blocks on an unsent commit would be waiting for an answer to a
-        // question the compositor has not been asked.
-        client.flush(connection.display) catch |err| switch (err) {
+        // What is already queued is delivered before any sleep, and having
+        // delivered it is a reason not to sleep at all: the caller has events
+        // to look at.
+        var delivered: u32 = 0;
+        while (!client.prepareRead(display)) {
+            delivered += client.dispatchPending(display) catch return connection.fail();
+        }
+
+        // Requests are buffered until something sends them, and a wait on an
+        // unsent commit would be waiting for an answer to a question the
+        // compositor has not been asked.
+        client.flush(display) catch |err| switch (err) {
             // The compositor has not drained the socket. The requests stay
             // queued and the next flush sends them.
             error.WouldBlock => {},
-            error.ConnectionLost => return connection.fail(),
+            error.ConnectionLost => {
+                client.cancelRead(display);
+                return connection.fail();
+            },
         };
 
         // A key repeat is the one thing here that comes from the clock rather
@@ -384,10 +466,45 @@ pub const Platform = struct {
             }
         }
 
-        _ = (if (wait) |ns|
-            client.dispatchTimeout(connection.display, ns)
-        else
-            client.dispatch(connection.display)) catch return connection.fail();
+        if (delivered != 0) wait = 0;
+
+        var fds: [1 + window.max_wait_sources]linux.pollfd = undefined;
+        fds[0] = .{ .fd = client.descriptor(display), .events = linux.POLL.IN };
+        for (sources, fds[1..][0..sources.len]) |source, *slot| {
+            var events: i16 = 0;
+            if (source.read) events |= linux.POLL.IN;
+            if (source.write) events |= linux.POLL.OUT;
+            slot.* = .{ .fd = source.fd, .events = events };
+        }
+        for (fds[0 .. 1 + sources.len]) |*slot| slot.revents = 0;
+
+        var limit: linux.timespec = undefined;
+        if (wait) |ns| limit = .{
+            .sec = @intCast(ns / std.time.ns_per_s),
+            .nsec = @intCast(ns % std.time.ns_per_s),
+        };
+        // An interrupted or failed wait reports nothing ready, and the caller
+        // comes round again as it would after a timeout.
+        const woken = linux.errno(linux.ppoll(&fds, 1 + sources.len, if (wait != null) &limit else null, null)) == .SUCCESS;
+
+        // The announcement made above is settled one way or the other. An
+        // error on the socket goes to the read too, which is what reports it.
+        if (woken and fds[0].revents != 0) {
+            client.readEvents(display) catch return connection.fail();
+        } else {
+            client.cancelRead(display);
+        }
+        _ = client.dispatchPending(display) catch return connection.fail();
+
+        if (woken) {
+            for (sources, fds[1..][0..sources.len]) |*source, slot| {
+                source.ready = .{
+                    .read = slot.revents & linux.POLL.IN != 0,
+                    .write = slot.revents & linux.POLL.OUT != 0,
+                    .closed = slot.revents & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0,
+                };
+            }
+        }
 
         if (connection.seat) |*seat| seat.deliverRepeats();
     }
@@ -407,13 +524,83 @@ fn decorate(connection: *Connection, toplevel: *xdg.Toplevel) ?*zxdg.ToplevelDec
     return decoration;
 }
 
+// The anchor is a bitfield that the bindings carry as an enum of its four
+// named bits, so a combination is made from the integer.
+fn anchorBits(edges: window.Edges) zwlr.ZwlrLayerSurfaceV1.Anchor {
+    const Anchor = zwlr.ZwlrLayerSurfaceV1.Anchor;
+    var bits: u32 = 0;
+    if (edges.top) bits |= @backingInt(Anchor.top);
+    if (edges.bottom) bits |= @backingInt(Anchor.bottom);
+    if (edges.left) bits |= @backingInt(Anchor.left);
+    if (edges.right) bits |= @backingInt(Anchor.right);
+    return @fromBackingInt(bits);
+}
+
+// `on_demand` entered the protocol at version 4
+// (zwlr_layer_surface_v1.keyboard_interactivity), and a value the compositor
+// does not know is the invalid_keyboard_interactivity protocol error. Against
+// an older compositor the surface goes without the keyboard: `exclusive` would
+// take it from every window, which nobody who asked for `on_demand` wanted.
+const on_demand_since = 4;
+
+fn keyboardInteractivity(
+    layer_surface: *zwlr.ZwlrLayerSurfaceV1,
+    requested: window.KeyboardFocus,
+) zwlr.ZwlrLayerSurfaceV1.KeyboardInteractivity {
+    return switch (requested) {
+        .none => .none,
+        .exclusive => .exclusive,
+        .on_demand => {
+            const version = layer_surface.proxy().version();
+            if (version >= on_demand_since) return .on_demand;
+            std.log.warn(
+                "wayland: layer shell version {d} has no on-demand keyboard focus; the surface takes none",
+                .{version},
+            );
+            return .none;
+        },
+    };
+}
+
+// The pair that carries a fractional scale for one surface.
+const Scaling = struct {
+    viewport: ?*wp_viewporter.Viewport,
+    fractional_scale: ?*wp_fractional_scale.FractionalScaleV1,
+
+    // Created together or not at all, which Platform.init already guaranteed
+    // for the two managers. A surface that gets neither falls back to the
+    // integer buffer scale.
+    fn init(connection: *Connection, surface: *wl.Surface) Scaling {
+        const manager = connection.fractional_scales orelse return .none;
+        const viewporter = connection.viewporter orelse return .none;
+
+        const fractional_scale = manager.getFractionalScale(surface) catch return .none;
+        const viewport = viewporter.getViewport(surface) catch {
+            fractional_scale.destroy();
+            return .none;
+        };
+        return .{ .viewport = viewport, .fractional_scale = fractional_scale };
+    }
+
+    const none: Scaling = .{ .viewport = null, .fractional_scale = null };
+};
+
+// What the compositor takes the surface to be. The role owns the configure
+// sequence: who sends it, what it carries and which object acknowledges it.
+const Role = union(enum) {
+    toplevel: struct {
+        xdg_surface: *xdg.Surface,
+        toplevel: *xdg.Toplevel,
+        decoration: ?*zxdg.ToplevelDecorationV1,
+    },
+    layer: *zwlr.ZwlrLayerSurfaceV1,
+};
+
 pub const Window = struct {
     connection: *Connection,
 
     surface: *wl.Surface,
-    xdg_surface: *xdg.Surface,
-    toplevel: *xdg.Toplevel,
-    decoration: ?*zxdg.ToplevelDecorationV1,
+    role: Role,
     viewport: ?*wp_viewporter.Viewport,
     fractional_scale: ?*wp_fractional_scale.FractionalScaleV1,
 
@@ -431,10 +618,11 @@ pub const Window = struct {
     // client, and this is the answer given when it does.
     preferred: Extent2D,
 
-    // A configure sequence is a set of events that the xdg_surface.configure
-    // closes, and the whole set is meant to be applied at once (xdg-shell.xml,
-    // xdg_surface.configure). These accumulate it; the fields below hold what
-    // was applied.
+    // A toplevel's configure sequence is a set of events that the
+    // xdg_surface.configure closes, and the whole set is meant to be applied at
+    // once (xdg-shell.xml, xdg_surface.configure). These accumulate it; the
+    // fields below hold what was applied. A layer surface's configure is one
+    // event and passes through the same pair.
     pending_logical: Extent2D,
     pending_scale: u32 = scale_denominator,
 
@@ -449,9 +637,14 @@ pub const Window = struct {
         self.input = null;
         if (self.fractional_scale) |scale| scale.destroy();
         if (self.viewport) |viewport| viewport.destroy();
-        if (self.decoration) |decoration| decoration.destroy();
-        self.toplevel.destroy();
-        self.xdg_surface.destroy();
+        switch (self.role) {
+            .toplevel => |role| {
+                if (role.decoration) |decoration| decoration.destroy();
+                role.toplevel.destroy();
+                role.xdg_surface.destroy();
+            },
+            .layer => |layer_surface| layer_surface.destroy(),
+        }
         self.surface.destroy();
         self.* = undefined;
     }
@@ -474,8 +667,13 @@ pub const Window = struct {
 
         if (!self.listening) {
             self.surface.setListener(*Window, onSurface, self);
-            self.xdg_surface.setListener(*Window, onXdgSurface, self);
-            self.toplevel.setListener(*Window, onToplevel, self);
+            switch (self.role) {
+                .toplevel => |role| {
+                    role.xdg_surface.setListener(*Window, onXdgSurface, self);
+                    role.toplevel.setListener(*Window, onToplevel, self);
+                },
+                .layer => |layer_surface| layer_surface.setListener(*Window, onLayerSurface, self),
+            }
             if (self.fractional_scale) |scale| scale.setListener(*Window, onFractionalScale, self);
             self.listening = true;
 
@@ -505,7 +703,12 @@ pub const Window = struct {
     // SurfaceMetrics through the ordinary path; leaving fullscreen is answered
     // the same way, and a zero size there falls back to the preferred one.
     pub fn setFullscreen(self: *Window, fullscreen: bool) void {
-        if (fullscreen) self.toplevel.setFullscreen(null) else self.toplevel.unsetFullscreen();
+        switch (self.role) {
+            .toplevel => |role| if (fullscreen) role.toplevel.setFullscreen(null) else role.toplevel.unsetFullscreen(),
+            // Its extent is its anchors and its size, and the protocol has no
+            // request that overrides them.
+            .layer => {},
+        }
     }
 
     pub fn clipboardText(self: *Window, buffer: []u8) window.ClipboardError![]const u8 {
@@ -558,8 +761,8 @@ pub const Window = struct {
 
     // Latches what the configure sequence accumulated.
     //
-    // `serial` is the xdg_surface.configure that closed the sequence, and is
-    // absent when a scale arrived on its own. Nothing in the protocols promises
+    // `serial` is the configure that closed the sequence, and is absent when a
+    // scale arrived on its own. Nothing in the protocols promises
     // a configure after a scale change, so waiting for one would leave the
     // buffer at the old scale for as long as the window kept its size.
     fn applyPending(self: *Window, serial: ?u32) void {
@@ -580,7 +783,10 @@ pub const Window = struct {
         );
 
         if (serial) |configure| {
-            self.xdg_surface.ackConfigure(configure);
+            switch (self.role) {
+                .toplevel => |role| role.xdg_surface.ackConfigure(configure),
+                .layer => |layer_surface| layer_surface.ackConfigure(configure),
+            }
             self.configured = true;
         }
         if (changed) self.submitMetrics();
@@ -614,6 +820,36 @@ fn onToplevel(_: *xdg.Toplevel, event: xdg.Toplevel.Event, self: *Window) void {
         // Neither is acted on: nothing here asks to be maximized or fullscreen,
         // and the configure above is already the size that has to be honoured.
         .configure_bounds, .wm_capabilities => {},
+    }
+}
+
+fn onLayerSurface(
+    _: *zwlr.ZwlrLayerSurfaceV1,
+    event: zwlr.ZwlrLayerSurfaceV1.Event,
+    self: *Window,
+) void {
+    switch (event) {
+        .configure => |configure| {
+            // Zero leaves the dimension to the client
+            // (zwlr_layer_surface_v1.configure), which already said what it
+            // wanted when it set its size.
+            //
+            // Both ends are clamped because both come from outside. The
+            // viewport takes a signed destination and refuses a zero one
+            // (viewporter.xml, wp_viewport.set_destination), and a compositor
+            // may answer zero on the very axis the client left to it.
+            const largest = std.math.maxInt(i32);
+            const width = if (configure.width > 0) configure.width else self.preferred.width;
+            const height = if (configure.height > 0) configure.height else self.preferred.height;
+            self.pending_logical = .{
+                .width = std.math.clamp(width, 1, largest),
+                .height = std.math.clamp(height, 1, largest),
+            };
+            self.applyPending(configure.serial);
+        },
+        // The output went away or the user dismissed the surface, and the
+        // compositor ignores it from here on (zwlr_layer_surface_v1.closed).
+        .closed => self.closed = true,
     }
 }
 
