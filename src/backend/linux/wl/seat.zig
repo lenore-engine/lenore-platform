@@ -240,7 +240,9 @@ pub const Seat = struct {
         if (self.pointer) |pointer| release(pointer, wl.Pointer.since.release);
         self.cursor_shape = null;
         self.pointer = null;
-        self.pointer_focus = null;
+        // wl_seat.capabilities does not say a leave comes before the pointer
+        // capability goes (wayland.xml), so the window is told here.
+        self.leavePointer();
     }
 
     fn openKeyboard(self: *Seat) void {
@@ -286,10 +288,7 @@ pub const Seat = struct {
                 self.applyCursor();
                 self.reportCursor(enter.surface_x, enter.surface_y);
             },
-            .leave => {
-                self.pointer_focus = null;
-                self.frame.clear();
-            },
+            .leave => self.leavePointer(),
             .motion => |motion| {
                 // A locked pointer reports nothing here: the position does not
                 // move, and the relative pointer is what carries the movement.
@@ -325,6 +324,14 @@ pub const Seat = struct {
             // reflects.
             .axis_discrete, .axis_relative_direction, .warp => {},
         }
+    }
+
+    // A scroll still gathering in the frame belongs to the surface being left,
+    // and is dropped rather than flushed to it.
+    fn leavePointer(self: *Seat) void {
+        if (inputOf(self.pointer_focus)) |input| input.submit(.{ .cursor_leave = .{} });
+        self.pointer_focus = null;
+        self.frame.clear();
     }
 
     fn reportCursor(self: *Seat, x: client.Fixed, y: client.Fixed) void {

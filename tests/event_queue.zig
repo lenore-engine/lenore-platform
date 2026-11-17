@@ -88,6 +88,22 @@ test "non-coalescible payloads are barriers" {
     try testing.expect(batch[1].payload == .key);
     try testing.expect(batch[2].payload == .cursor);
 }
+test "a cursor leave survives the motion around it" {
+    var queue = try platform.EventQueue.initCapacity(testing.allocator, 4, 4);
+    defer queue.deinit(testing.allocator);
+
+    try testing.expect(queue.submit(testing.allocator, 10, cursor(1, 2, 1)));
+    try testing.expect(queue.submit(testing.allocator, 20, .{ .cursor_leave = .{} }));
+    try testing.expect(queue.submit(testing.allocator, 30, cursor(3, 4, 1)));
+    try testing.expect(queue.submit(testing.allocator, 40, cursor(5, 6, 1)));
+
+    const batch = try queue.takeBatch();
+    defer queue.releaseBatch();
+    try testing.expectEqual(3, batch.len);
+    try testing.expect(batch[0].payload == .cursor);
+    try testing.expect(batch[1].payload == .cursor_leave);
+    try testing.expectEqual([2]f32{ 5, 6 }, batch[2].payload.cursor.logical_position);
+}
 test "overflow discards once and leaves a sequence gap" {
     var queue = try platform.EventQueue.initCapacity(testing.allocator, 1, 2);
     defer queue.deinit(testing.allocator);

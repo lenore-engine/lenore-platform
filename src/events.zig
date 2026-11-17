@@ -212,6 +212,13 @@ pub const CursorEvent = struct {
     metrics_generation: u32,
 };
 
+// The pointer is no longer over the window. The position from the last cursor
+// event belongs to a pointer that has gone, so anything it highlights is
+// stale. The next cursor event is the pointer's return.
+pub const CursorLeaveEvent = struct {
+    device: DeviceId = .primary,
+};
+
 pub const MouseButton = enum(u8) { left, right, middle, back, forward, other };
 
 pub const MouseButtonEvent = struct {
@@ -262,6 +269,7 @@ pub const Payload = union(enum) {
     key: KeyEvent,
     text: TextChunk,
     cursor: CursorEvent,
+    cursor_leave: CursorLeaveEvent,
     mouse_button: MouseButtonEvent,
     scroll: ScrollEvent,
     focus: FocusEvent,

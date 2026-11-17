@@ -55,6 +55,7 @@ pub const KeyEvent = events.KeyEvent;
 pub const TextKind = events.TextKind;
 pub const TextChunk = events.TextChunk;
 pub const CursorEvent = events.CursorEvent;
+pub const CursorLeaveEvent = events.CursorLeaveEvent;
 pub const MouseButton = events.MouseButton;
 pub const MouseButtonEvent = events.MouseButtonEvent;
 pub const ScrollPhase = events.ScrollPhase;
