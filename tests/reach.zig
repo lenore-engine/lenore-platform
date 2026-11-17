@@ -19,6 +19,7 @@ test "the window-facing surface is compiled" {
         _ = &platform.Platform.createLayerSurface;
         _ = &platform.Platform.createPopup;
         _ = &platform.Window.setKeyboardFocus;
+        _ = &platform.Window.setLayerSize;
         _ = &platform.Platform.waitEventsWith;
     }
     _ = &platform.Platform.pollEvents;

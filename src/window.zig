@@ -130,16 +130,21 @@ pub const LayerOptions = struct {
     margin: Margins = .{},
     keyboard: KeyboardFocus = .none,
 
-    // A zero axis without both of its edges is a protocol error
-    // (zwlr_layer_surface_v1.set_size), and a protocol error ends the
-    // connection for every surface of the process. Refused here instead.
     pub fn validate(self: LayerOptions) error{InvalidLayerSize}!void {
-        if (self.size.width == 0 and !(self.anchor.left and self.anchor.right))
-            return error.InvalidLayerSize;
-        if (self.size.height == 0 and !(self.anchor.top and self.anchor.bottom))
-            return error.InvalidLayerSize;
+        return validateLayerSize(self.size, self.anchor);
     }
 };
+
+// A zero axis without both of its edges is a protocol error
+// (zwlr_layer_surface_v1.set_size), and a protocol error ends the connection
+// for every surface of the process. Refused here instead, at creation and at
+// every later change of size.
+pub fn validateLayerSize(size: Extent2D, anchor: Edges) error{InvalidLayerSize}!void {
+    if (size.width == 0 and !(anchor.left and anchor.right))
+        return error.InvalidLayerSize;
+    if (size.height == 0 and !(anchor.top and anchor.bottom))
+        return error.InvalidLayerSize;
+}
 
 // A point of a rectangle, or the direction from a point a popup extends in:
 // the centre, the middle of an edge, or a corner (xdg-shell.xml,
@@ -407,6 +412,24 @@ pub const Window = struct {
     // target does not compile.
     pub fn setKeyboardFocus(self: *Window, focus: KeyboardFocus) void {
         self.impl.setKeyboardFocus(focus);
+    }
+
+    // Changes a layer surface's size and exclusive zone, which `LayerOptions`
+    // set when it was created. The size is checked against the anchors the
+    // surface was created with, as at creation, and nothing changes when it
+    // is refused.
+    //
+    // Both are double-buffered (wlr-layer-shell-unstable-v1.xml,
+    // zwlr_layer_surface_v1.set_size and set_exclusive_zone), and this commits
+    // them at once, as `setKeyboardFocus` does and with the same caveat about
+    // other pending state. The size the compositor then assigns arrives as
+    // SurfaceMetrics, through the configure that answers the commit.
+    //
+    // A window or a popup has no such state, and ignores this. Only a backend
+    // whose desktop has layer surfaces declares it, so calling it on another
+    // target does not compile.
+    pub fn setLayerSize(self: *Window, size: Extent2D, exclusive: ExclusiveZone) error{InvalidLayerSize}!void {
+        return self.impl.setLayerSize(size, exclusive);
     }
 
     // The clipboard's text, copied into `buffer`.

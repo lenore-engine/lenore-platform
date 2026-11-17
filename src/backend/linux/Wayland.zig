@@ -366,11 +366,7 @@ pub const Platform = struct {
         // captureInput that asks for the first configure.
         layer_surface.setSize(options.size.width, options.size.height);
         layer_surface.setAnchor(anchorBits(options.anchor));
-        layer_surface.setExclusiveZone(switch (options.exclusive) {
-            .yield => 0,
-            .reserve => |distance| distance,
-            .ignore => -1,
-        });
+        layer_surface.setExclusiveZone(exclusiveZone(options.exclusive));
         layer_surface.setMargin(
             options.margin.top,
             options.margin.right,
@@ -387,6 +383,7 @@ pub const Platform = struct {
             .role = .{ .layer = layer_surface },
             .viewport = scaling.viewport,
             .fractional_scale = scaling.fractional_scale,
+            .layer_anchor = options.anchor,
             .preferred = options.size,
             .logical = options.size,
             .pending_logical = options.size,
@@ -616,6 +613,14 @@ fn anchorBits(edges: window.Edges) zwlr.ZwlrLayerSurfaceV1.Anchor {
     return @fromBackingInt(bits);
 }
 
+fn exclusiveZone(zone: window.ExclusiveZone) i32 {
+    return switch (zone) {
+        .yield => 0,
+        .reserve => |distance| distance,
+        .ignore => -1,
+    };
+}
+
 // The positioner's anchor and gravity are two enums with the same members,
 // and both call the centre `none` (xdg-shell.xml, xdg_positioner).
 fn positionerPlacement(comptime T: type, placement: window.Placement) T {
@@ -722,6 +727,10 @@ pub const Window = struct {
     // Next window in the connection's list. Linked by captureInput, which is
     // also where this window's address stops moving.
     next: ?*Window = null,
+
+    // The edges a layer surface was anchored to, which decide the sizes it
+    // may ask for later. Unused by the other roles.
+    layer_anchor: window.Edges = .{},
 
     // What the caller asked for. A configure is free to leave the size to the
     // client, and this is the answer given when it does.
@@ -835,6 +844,21 @@ pub const Window = struct {
                 layer_surface.setKeyboardInteractivity(keyboardInteractivity(layer_surface, focus));
                 // Before captureInput the surface has not had its first
                 // commit, and the state goes with that one.
+                if (self.listening) self.surface.commit();
+            },
+            .toplevel, .popup => {},
+        }
+    }
+
+    pub fn setLayerSize(self: *Window, size: Extent2D, exclusive: window.ExclusiveZone) error{InvalidLayerSize}!void {
+        switch (self.role) {
+            .layer => |layer_surface| {
+                try window.validateLayerSize(size, self.layer_anchor);
+                // A configure that leaves an axis to the client is answered
+                // with this from now on.
+                self.preferred = size;
+                layer_surface.setSize(size.width, size.height);
+                layer_surface.setExclusiveZone(exclusiveZone(exclusive));
                 if (self.listening) self.surface.commit();
             },
             .toplevel, .popup => {},
