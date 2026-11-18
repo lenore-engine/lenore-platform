@@ -158,6 +158,17 @@ pub fn validateLayerSize(size: Extent2D, anchor: Edges) error{InvalidLayerSize}!
         return error.InvalidLayerSize;
 }
 
+// A picture `showPixels` takes is one u32 per pixel. The memory it goes into is
+// sized by a signed 32-bit integer (wayland.xml, wl_shm.create_pool), so a
+// picture of more than 2 GiB cannot be shared, and a protocol error ends the
+// connection for every surface of the process. Refused here instead, with a
+// length that does not match the extent.
+pub fn validatePixels(extent: Extent2D, len: usize) error{InvalidPixels}!void {
+    const count = @as(u64, extent.width) * extent.height;
+    if (count == 0 or count != len) return error.InvalidPixels;
+    if (count > std.math.maxInt(i32) / 4) return error.InvalidPixels;
+}
+
 // A point of a rectangle, or the direction from a point a popup extends in:
 // the centre, the middle of an edge, or a corner (xdg-shell.xml,
 // xdg_positioner.set_anchor and set_gravity, where `none` is the centre).
@@ -239,6 +250,21 @@ pub const CreatePopupError = error{
     WindowCreationFailed,
 };
 pub const CursorModeError = error{CursorModeUnavailable};
+pub const ShowPixelsError = error{
+    // Not one pixel for each of `extent`, or more than can be shared.
+    InvalidPixels,
+    // The compositor has not configured the surface, and a buffer attached
+    // before the first configure is a protocol error (xdg-shell.xml,
+    // xdg_surface.error.unconfigured_buffer; wlr-layer-shell-unstable-v1.xml,
+    // zwlr_layer_shell_v1.get_layer_surface).
+    Unconfigured,
+    // Not the surface's framebuffer extent. A SurfaceMetrics carrying the one
+    // to draw at is on its way or already in the batch.
+    StaleExtent,
+    // The compositor offers no shared memory, or the memory could not be
+    // made or handed over.
+    SharedMemoryFailed,
+};
 
 pub const ClipboardError = error{
     // Nothing on the clipboard, or nothing on it that is text. An ordinary
@@ -442,6 +468,30 @@ pub const Window = struct {
     // target does not compile.
     pub fn setLayerSize(self: *Window, size: Extent2D, exclusive: ExclusiveZone) error{InvalidLayerSize}!void {
         return self.impl.setLayerSize(size, exclusive);
+    }
+
+    // Makes `pixels` the surface's content, for a surface no graphics device
+    // presents to: a wallpaper, drawn once and then left alone.
+    //
+    // One u32 per pixel, 0xXXRRGGBB with the top byte ignored, so the surface
+    // is opaque. Rows run top to bottom with nothing between them, and
+    // `extent` is the framebuffer extent of the latest SurfaceMetrics.
+    //
+    // The pixels are copied into memory shared with the compositor, and this
+    // process lets go of it before returning: a buffer whose memory is never
+    // written again may be given up before the compositor is done with it
+    // (wayland.xml, wl_surface.attach). What the picture costs from then on
+    // is the compositor's.
+    //
+    // A surface takes its content either from this or from a graphics device,
+    // never both: each attaches buffers of its own, and the commit last made
+    // decides which one shows.
+    //
+    // Only a backend whose desktop shares memory with its compositor declares
+    // this, so calling it on another target does not compile.
+    pub fn showPixels(self: *Window, extent: Extent2D, pixels: []const u32) ShowPixelsError!void {
+        try validatePixels(extent, pixels.len);
+        return self.impl.showPixels(extent, pixels);
     }
 
     // The clipboard's text, copied into `buffer`.

@@ -39,6 +39,8 @@ pub const CreateLayerSurfaceError = window.CreateLayerSurfaceError;
 pub const CreatePopupError = window.CreatePopupError;
 pub const CursorModeError = window.CursorModeError;
 pub const ClipboardError = window.ClipboardError;
+pub const ShowPixelsError = window.ShowPixelsError;
+pub const validatePixels = window.validatePixels;
 
 pub const Input = input.Input;
 pub const InputState = @import("input_state.zig").InputState;

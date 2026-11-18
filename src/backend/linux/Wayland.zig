@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const window = @import("../../window.zig");
 const Input = @import("../../input.zig").Input;
@@ -67,6 +68,7 @@ pub const Connection = struct {
     cursor_shapes: ?*wp_cursor.CursorShapeManagerV1 = null,
     data_devices: ?*wl.DataDeviceManager = null,
     layer_shell: ?*zwlr.ZwlrLayerShellV1 = null,
+    shm: ?*wl.Shm = null,
 
     // Bound during the registry sweep, then made into the seat below. The two
     // are separate because a seat listener needs the address the seat will keep
@@ -189,6 +191,7 @@ fn onRegistry(_: *wl.Registry, event: wl.Registry.Event, connection: *Connection
                 global.version,
             );
             connection.bindGlobal(zwlr.ZwlrLayerShellV1, &connection.layer_shell, global.name, interface, global.version);
+            connection.bindGlobal(wl.Shm, &connection.shm, global.name, interface, global.version);
         },
         // Nothing bound here is ever removed by a compositor in practice, and
         // reacting would mean tearing down a live window. A global that goes
@@ -268,6 +271,13 @@ pub const Platform = struct {
     pub fn deinit(self: *Platform) void {
         const connection = self.connection;
         if (connection.seat) |*seat| seat.deinit();
+        // wl_shm.release exists from version 2.
+        if (connection.shm) |shm| {
+            if (shm.proxy().version() >= wl.Shm.since.release)
+                shm.release()
+            else
+                shm.proxy().destroy();
+        }
         // The same versioned-destructor shape as the compositor below:
         // zwlr_layer_shell_v1.destroy exists from version 3.
         if (connection.layer_shell) |layer_shell| {
@@ -762,9 +772,18 @@ pub const Window = struct {
     configured: bool = false,
     closed: bool = false,
 
+    // The buffer showPixels last committed, until the compositor releases it
+    // or another replaces it. smithay 0.7 reads a wl_shm buffer when it first
+    // draws the surface rather than when it is committed
+    // (src/backend/renderer/utils/wayland.rs, RendererSurfaceState::update_buffer
+    // keeps the buffer and clears the textures), so one destroyed sooner would
+    // leave nothing to read on a surface not yet drawn.
+    shown: ?*wl.Buffer = null,
+
     pub fn deinit(self: *Window) void {
         self.connection.unregister(self);
         self.input = null;
+        if (self.shown) |buffer| buffer.destroy();
         if (self.fractional_scale) |scale| scale.destroy();
         if (self.viewport) |viewport| viewport.destroy();
         switch (self.role) {
@@ -877,6 +896,54 @@ pub const Window = struct {
         }
     }
 
+    // Reached only through window.Window.showPixels, whose validatePixels
+    // holds the byte count at or below maxInt(i32): every cast to i32 below
+    // fits by that.
+    pub fn showPixels(self: *Window, extent: Extent2D, pixels: []const u32) window.ShowPixelsError!void {
+        if (!self.configured) return error.Unconfigured;
+        const current = self.framebufferExtent();
+        if (extent.width != current.width or extent.height != current.height) return error.StaleExtent;
+        const shm = self.connection.shm orelse return error.SharedMemoryFailed;
+
+        const size = pixels.len * @sizeOf(u32);
+        const fd = try sharedMemory(pixels, size);
+        // libwayland duplicates a descriptor as the request is marshalled
+        // (wayland 1.26.0, src/connection.c:849, wl_closure_marshal), so this
+        // one can go as soon as the pool is asked for.
+        defer _ = wl_posix.close(fd);
+        const pool = shm.createPool(fd, @intCast(size)) catch return error.SharedMemoryFailed;
+        // The memory stays for as long as a buffer made from it does
+        // (wayland.xml, wl_shm_pool.destroy).
+        defer pool.destroy();
+        // xrgb8888 is one of the two formats every compositor takes
+        // (wayland.xml, wl_shm.format).
+        const buffer = pool.createBuffer(
+            0,
+            @intCast(extent.width),
+            @intCast(extent.height),
+            @intCast(extent.width * @sizeOf(u32)),
+            .xrgb8888,
+        ) catch return error.SharedMemoryFailed;
+        buffer.setListener(*Window, onBuffer, self);
+
+        // The buffer is the configured size in pixels, so the viewport set
+        // when the configure was applied, or the integer buffer scale, maps
+        // it onto the logical rectangle unchanged.
+        self.surface.attach(buffer, 0, 0);
+        const whole = std.math.maxInt(i32);
+        if (self.surface.proxy().version() >= wl.Surface.since.damageBuffer)
+            self.surface.damageBuffer(0, 0, whole, whole)
+        else
+            self.surface.damage(0, 0, whole, whole);
+        self.surface.commit();
+
+        // Its memory is never written again, which is what allows it to go
+        // before its release (wayland.xml, wl_surface.attach), and the
+        // compositor reads the one just committed from now on.
+        if (self.shown) |previous| previous.destroy();
+        self.shown = buffer;
+    }
+
     pub fn clipboardText(self: *Window, buffer: []u8) window.ClipboardError![]const u8 {
         const seat = if (self.connection.seat) |*value| value else return error.ClipboardUnavailable;
         return seat.clipboardText(buffer);
@@ -963,6 +1030,43 @@ pub const Window = struct {
 fn scalePixels(logical: u32, scale: u32) u32 {
     const scaled = (@as(u64, logical) * scale + scale_denominator / 2) / scale_denominator;
     return @intCast(@max(1, @min(scaled, std.math.maxInt(u32))));
+}
+
+// A memory file of `size` bytes holding `pixels` in the byte order wl_shm's
+// formats are defined in, which is little endian (wayland.xml, wl_shm.format).
+// The mapping goes before this returns: the compositor maps the file itself,
+// and this process holds nothing of the picture but the descriptor.
+fn sharedMemory(pixels: []const u32, size: usize) error{SharedMemoryFailed}!i32 {
+    const created = linux.memfd_create("lenore-pixels", linux.MFD.CLOEXEC);
+    if (linux.errno(created) != .SUCCESS) return error.SharedMemoryFailed;
+    const fd: i32 = @intCast(created);
+    errdefer _ = wl_posix.close(fd);
+
+    if (linux.errno(linux.ftruncate(fd, @intCast(size))) != .SUCCESS) return error.SharedMemoryFailed;
+    const mapping = std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0) catch
+        return error.SharedMemoryFailed;
+    defer std.posix.munmap(mapping);
+
+    const target = std.mem.bytesAsSlice(u32, mapping);
+    switch (comptime builtin.cpu.arch.endian()) {
+        .little => @memcpy(target, pixels),
+        .big => for (target, pixels) |*slot, pixel| {
+            slot.* = @byteSwap(pixel);
+        },
+    }
+    return fd;
+}
+
+fn onBuffer(buffer: *wl.Buffer, event: wl.Buffer.Event, self: *Window) void {
+    switch (event) {
+        // The surface keeps what it shows (wayland.xml, wl_surface.attach).
+        // A buffer replaced before its release was destroyed then, and
+        // libwayland delivers nothing to a destroyed proxy.
+        .release => if (self.shown == buffer) {
+            buffer.destroy();
+            self.shown = null;
+        },
+    }
 }
 
 fn onXdgSurface(_: *xdg.Surface, event: xdg.Surface.Event, self: *Window) void {
