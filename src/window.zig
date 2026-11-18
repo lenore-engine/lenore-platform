@@ -112,6 +112,17 @@ pub const KeyboardFocus = enum {
     on_demand,
 };
 
+// Where on a layer surface the pointer and touch reach it
+// (wl_surface.set_input_region). Outside it they go to the surface below, as
+// if this one were not there.
+pub const InputRegion = enum {
+    // The whole surface, which is what a surface starts with.
+    whole,
+    // Nowhere. The surface is only seen: a wallpaper, which would otherwise
+    // be woken by every motion over the desktop.
+    none,
+};
+
 // What a layer surface is opened with.
 //
 // It lands on the output the compositor chooses, which the protocol describes
@@ -129,6 +140,7 @@ pub const LayerOptions = struct {
     exclusive: ExclusiveZone = .yield,
     margin: Margins = .{},
     keyboard: KeyboardFocus = .none,
+    input: InputRegion = .whole,
 
     pub fn validate(self: LayerOptions) error{InvalidLayerSize}!void {
         return validateLayerSize(self.size, self.anchor);

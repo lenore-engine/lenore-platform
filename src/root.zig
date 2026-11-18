@@ -24,6 +24,7 @@ pub const Edges = window.Edges;
 pub const Margins = window.Margins;
 pub const ExclusiveZone = window.ExclusiveZone;
 pub const KeyboardFocus = window.KeyboardFocus;
+pub const InputRegion = window.InputRegion;
 pub const LayerOptions = window.LayerOptions;
 pub const Placement = window.Placement;
 pub const PopupAdjustment = window.PopupAdjustment;

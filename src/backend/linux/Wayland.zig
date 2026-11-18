@@ -374,6 +374,18 @@ pub const Platform = struct {
             options.margin.left,
         );
         layer_surface.setKeyboardInteractivity(keyboardInteractivity(layer_surface, options.keyboard));
+        switch (options.input) {
+            // The initial input region is infinite (wayland.xml,
+            // wl_surface.set_input_region), so there is nothing to send.
+            .whole => {},
+            // An empty region. The request copies it, so it can go at once
+            // (the same request's description).
+            .none => {
+                const region = compositor.createRegion() catch return error.WindowCreationFailed;
+                surface.setInputRegion(region);
+                region.destroy();
+            },
+        }
 
         const scaling: Scaling = .init(connection, surface);
 
