@@ -313,7 +313,9 @@ pub const Platform = struct {
     }
 
     pub fn createWindow(self: *Platform, options: window.WindowOptions) window.CreateWindowError!Window {
-        const preferred = options.preferred;
+        // A window floats until a configure says otherwise, and a floating
+        // window keeps its proportions from the first size it asks for.
+        const preferred = if (options.aspect) |aspect| window.fitAspect(options.preferred, aspect) else options.preferred;
         const connection = self.connection;
         const compositor = connection.compositor orelse return error.WindowCreationFailed;
         const wm_base = connection.wm_base orelse return error.WindowCreationFailed;
@@ -345,7 +347,9 @@ pub const Platform = struct {
             } },
             .viewport = scaling.viewport,
             .fractional_scale = scaling.fractional_scale,
+            .aspect = options.aspect,
             .preferred = preferred,
+            .proposed = preferred,
             .logical = preferred,
             .pending_logical = preferred,
         };
@@ -388,13 +392,8 @@ pub const Platform = struct {
             // The initial input region is infinite (wayland.xml,
             // wl_surface.set_input_region), so there is nothing to send.
             .whole => {},
-            // An empty region. The request copies it, so it can go at once
-            // (the same request's description).
-            .none => {
-                const region = compositor.createRegion() catch return error.WindowCreationFailed;
-                surface.setInputRegion(region);
-                region.destroy();
-            },
+            .none, .rects => sendInputRegion(compositor, surface, options.input) catch
+                return error.WindowCreationFailed,
         }
 
         const scaling: Scaling = .init(connection, surface);
@@ -609,6 +608,27 @@ pub const Platform = struct {
     }
 };
 
+// Makes `region` the surface's pending input region.
+fn sendInputRegion(
+    compositor: *wl.Compositor,
+    surface: *wl.Surface,
+    region: window.InputRegion,
+) window.InputRegionError!void {
+    const rects: []const window.LogicalRect = switch (region) {
+        // A null region is an infinite one (wayland.xml,
+        // wl_surface.set_input_region).
+        .whole => return surface.setInputRegion(null),
+        .none => &.{},
+        .rects => |rects| rects,
+    };
+    const built = compositor.createRegion() catch return error.InputRegionFailed;
+    // The request copies the region, so it can go at once (the same
+    // request's description).
+    defer built.destroy();
+    for (rects) |rect| built.add(rect.x, rect.y, rect.width, rect.height);
+    surface.setInputRegion(built);
+}
+
 fn decorate(connection: *Connection, toplevel: *xdg.Toplevel) ?*zxdg.ToplevelDecorationV1 {
     const manager = connection.decorations orelse {
         // Without the protocol the compositor expects the client to draw its
@@ -758,6 +778,15 @@ pub const Window = struct {
     // client, and this is the answer given when it does.
     preferred: Extent2D,
 
+    // The proportions a toplevel keeps while it floats, the size the last
+    // configure proposed before they were applied, and whether that configure
+    // left the window floating. The proposal is kept so that a change of
+    // proportions is fitted to what the compositor offered, not to a size an
+    // earlier ratio already shrank. Unused by the other roles.
+    aspect: ?window.Aspect = null,
+    proposed: Extent2D = .{ .width = 0, .height = 0 },
+    floating: bool = true,
+
     // A toplevel's configure sequence is a set of events that the
     // xdg_surface.configure closes, and the whole set is meant to be applied at
     // once (xdg-shell.xml, xdg_surface.configure). These accumulate it; the
@@ -896,6 +925,37 @@ pub const Window = struct {
         }
     }
 
+    pub fn setAspect(self: *Window, aspect: ?window.Aspect) void {
+        switch (self.role) {
+            .toplevel => {
+                self.aspect = aspect;
+                if (!self.floating) return;
+                self.pending_logical = self.keptSize(self.proposed);
+                // Before the first configure the size goes with the answer
+                // to it. After it, a floating window's size is the client's
+                // to choose, and the metrics carry the choice to the frame
+                // that commits it.
+                if (self.configured) self.applyPending(null);
+            },
+            .layer, .popup => {},
+        }
+    }
+
+    // `size` as the window takes it: fitted to its proportions while it
+    // floats, as it is otherwise.
+    fn keptSize(self: *const Window, size: Extent2D) Extent2D {
+        const aspect = self.aspect orelse return size;
+        return if (self.floating) window.fitAspect(size, aspect) else size;
+    }
+
+    pub fn setInputRegion(self: *Window, region: window.InputRegion) window.InputRegionError!void {
+        // Platform.init refuses a connection without wl_compositor, and
+        // nothing unbinds it before Platform.deinit, which every window
+        // precedes.
+        const compositor = self.connection.compositor.?;
+        return sendInputRegion(compositor, self.surface, region);
+    }
+
     // Reached only through window.Window.showPixels, whose validatePixels
     // holds the byte count at or below maxInt(i32): every cast to i32 below
     // fits by that.
@@ -1022,6 +1082,16 @@ pub const Window = struct {
                 .popup => |role| role.xdg_surface.ackConfigure(configure),
             }
             self.configured = true;
+            // A new size reaches the compositor with the frame the metrics
+            // below ask for. An unchanged one asks for no frame, so nothing
+            // would commit. The protocols allow that: a commit need not follow
+            // an acknowledgement at once (wlr-layer-shell-unstable-v1.xml,
+            // ack_configure). But niri 26.04 holds its next configure until a
+            // commit or a timeout, and an interactive resize that a kept
+            // aspect answered with the same size stalled at every step
+            // (measured). A commit with no new buffer keeps the picture and
+            // carries the acknowledgement.
+            if (!changed) self.surface.commit();
         }
         if (changed) self.submitMetrics();
     }
@@ -1081,10 +1151,12 @@ fn onToplevel(_: *xdg.Toplevel, event: xdg.Toplevel.Event, self: *Window) void {
             // Zero means the compositor has no opinion and the client picks
             // (xdg-shell.xml, xdg_toplevel.configure). A negative width is not
             // in the protocol, and is read the same way rather than cast.
-            self.pending_logical = .{
+            self.proposed = .{
                 .width = if (configure.width > 0) @intCast(configure.width) else self.preferred.width,
                 .height = if (configure.height > 0) @intCast(configure.height) else self.preferred.height,
             };
+            self.floating = floats(configure.states.u32Slice());
+            self.pending_logical = self.keptSize(self.proposed);
         },
         .close => self.closed = true,
         // A size ceiling and the set of state changes the compositor supports.
@@ -1092,6 +1164,17 @@ fn onToplevel(_: *xdg.Toplevel, event: xdg.Toplevel.Event, self: *Window) void {
         // and the configure above is already the size that has to be honoured.
         .configure_bounds, .wm_capabilities => {},
     }
+}
+
+// Whether a window in these states may take a size other than the one
+// proposed. See `window.Aspect` for why these two may not and the tiled
+// states may.
+fn floats(states: []const u32) bool {
+    for (states) |state| switch (@as(xdg.Toplevel.State, @fromBackingInt(state))) {
+        .maximized, .fullscreen => return false,
+        else => {},
+    };
+    return true;
 }
 
 fn onLayerSurface(

@@ -53,7 +53,47 @@ pub const WindowOptions = struct {
     // suggested value is the basename of the application's desktop file, such
     // as "org.freedesktop.FooViewer" (xdg-shell.xml, xdg_toplevel.set_app_id).
     app_id: [:0]const u8,
+    // The proportions the window keeps while it floats. See `Aspect`.
+    aspect: ?Aspect = null,
 };
+
+// A width-to-height ratio a window keeps, such as a picture's.
+//
+// The protocol has no request for one, so it is kept by answering: a size
+// the compositor proposes is shrunk on one axis to the largest of these
+// proportions inside it. That is allowed while a window is resized, where the
+// proposed size is a maximum that a client with an aspect ratio may stay under
+// (xdg-shell.xml, xdg_toplevel.state, resizing), and while it floats, where a
+// proposed size is a hint (xdg_toplevel.configure). A maximized window must
+// take the size it is given (the same enum, maximized) and a fullscreen one
+// covers its output only at that size (fullscreen), so in those two the ratio
+// is set aside until the window is neither. The tiled states do not set it
+// aside: they say which edges to draw without shadow (tiled_left and the
+// others), not what size to take, and a compositor may report them for a
+// window that floats. niri does, for every window, under `prefer-no-csd`
+// (niri wiki, Configuration: Miscellaneous).
+pub const Aspect = struct {
+    width: u31,
+    height: u31,
+};
+
+// The largest size of `aspect`'s proportions inside `size`, each side at least
+// one. An aspect with a zero side keeps nothing and returns `size`.
+pub fn fitAspect(size: Extent2D, aspect: Aspect) Extent2D {
+    if (aspect.width == 0 or aspect.height == 0) return size;
+    const width: u64 = size.width;
+    const height: u64 = size.height;
+    // Whichever axis runs out first decides, and the other is rounded down so
+    // the result stays inside `size`. Both products fit: a u32 by a u31.
+    if (width * aspect.height <= height * aspect.width) return .{
+        .width = size.width,
+        .height = @intCast(@max(1, width * aspect.height / aspect.width)),
+    };
+    return .{
+        .width = @intCast(@max(1, height * aspect.width / aspect.height)),
+        .height = size.height,
+    };
+}
 
 // Where a layer surface sits in the output's stack, bottom-most first. Ordinary
 // windows are typically drawn between `bottom` and `top`
@@ -112,15 +152,32 @@ pub const KeyboardFocus = enum {
     on_demand,
 };
 
-// Where on a layer surface the pointer and touch reach it
-// (wl_surface.set_input_region). Outside it they go to the surface below, as
-// if this one were not there.
-pub const InputRegion = enum {
+// A rectangle of a surface, in its logical units from its top left corner.
+pub const LogicalRect = struct {
+    x: i32,
+    y: i32,
+    width: u31,
+    height: u31,
+};
+
+// Where on a surface the pointer and touch reach it. Outside it they go to the
+// surface below, as if this one were not there (wayland.xml,
+// wl_surface.set_input_region).
+pub const InputRegion = union(enum) {
     // The whole surface, which is what a surface starts with.
     whole,
     // Nowhere. The surface is only seen: a wallpaper, which would otherwise
     // be woken by every motion over the desktop.
     none,
+    // The union of these rectangles, such as a picture drawn on a transparent
+    // window, whose empty margins should not take clicks meant for what shows
+    // through them. Parts outside the surface are ignored. Copied when it is
+    // sent, so the slice need not outlive the call.
+    //
+    // The compositor tests a point against each rectangle in turn (smithay
+    // 0.7, RegionAttributes::contains), so a shape that is not a rectangle is
+    // better approximated by a few strips than traced pixel by pixel.
+    rects: []const LogicalRect,
 };
 
 // What a layer surface is opened with.
@@ -189,20 +246,12 @@ pub const PopupAdjustment = packed struct {
     resize_y: bool = false,
 };
 
-// A rectangle of the parent, in its logical units from its top left corner.
-pub const PopupAnchor = struct {
-    x: i32,
-    y: i32,
-    width: u31,
-    height: u31,
-};
-
 // What a popup is opened with: a rectangle of its parent, the point of that
 // rectangle it hangs from, and which way from that point it extends
 // (xdg-shell.xml, xdg_positioner). Where it lands is the compositor's answer,
 // and only the size comes back.
 pub const PopupOptions = struct {
-    rect: PopupAnchor,
+    rect: LogicalRect,
     anchor: Placement,
     gravity: Placement,
     // Logical size. Neither axis may be zero.
@@ -250,6 +299,8 @@ pub const CreatePopupError = error{
     WindowCreationFailed,
 };
 pub const CursorModeError = error{CursorModeUnavailable};
+// The client library could not allocate the region object.
+pub const InputRegionError = error{InputRegionFailed};
 pub const ShowPixelsError = error{
     // Not one pixel for each of `extent`, or more than can be shared.
     InvalidPixels,
@@ -468,6 +519,41 @@ pub const Window = struct {
     // target does not compile.
     pub fn setLayerSize(self: *Window, size: Extent2D, exclusive: ExclusiveZone) error{InvalidLayerSize}!void {
         return self.impl.setLayerSize(size, exclusive);
+    }
+
+    // Changes where the pointer and touch reach the surface, for a window, a
+    // layer surface or a popup alike: the region is the surface's, not its
+    // role's.
+    //
+    // This does not commit. The region is double-buffered (wayland.xml,
+    // wl_surface.set_input_region), and so is the picture: a presented buffer
+    // takes effect at a commit (wl_surface.attach). A region set before the
+    // frame that draws its shape is presented therefore changes with that
+    // frame, never one frame ahead of the picture or behind it. A surface that
+    // presents nothing afterwards keeps the old region until something else
+    // commits.
+    //
+    // Only a backend whose desktop has such a thing declares this, so calling
+    // it on another target does not compile.
+    pub fn setInputRegion(self: *Window, region: InputRegion) InputRegionError!void {
+        return self.impl.setInputRegion(region);
+    }
+
+    // Changes the proportions a window keeps, or lets them go with null, as
+    // `WindowOptions.aspect` set them when it was created.
+    //
+    // A floating window takes them at once: its size is fitted to them, and
+    // the new size arrives as SurfaceMetrics, to be drawn and so committed
+    // with the next frame. A size it was never offered is the client's to
+    // choose while it floats, since the compositor's own is a hint
+    // (xdg-shell.xml, xdg_toplevel.configure). Otherwise they wait for the
+    // window to float again.
+    //
+    // A layer surface or a popup has its size from its anchors or its
+    // positioner, and ignores this. Only a backend whose desktop has such a
+    // thing declares it, so calling it on another target does not compile.
+    pub fn setAspect(self: *Window, aspect: ?Aspect) void {
+        self.impl.setAspect(aspect);
     }
 
     // Makes `pixels` the surface's content, for a surface no graphics device
