@@ -18,6 +18,11 @@ test "the window-facing surface is compiled" {
     if (comptime @import("builtin").target.os.tag == .linux) {
         _ = &platform.Platform.createLayerSurface;
         _ = &platform.Platform.createPopup;
+        _ = &platform.Platform.outputs;
+        _ = &platform.Platform.lockSession;
+        _ = &platform.Platform.sessionLock;
+        _ = &platform.Platform.unlockSession;
+        _ = &platform.Platform.createLockSurface;
         _ = &platform.Window.setKeyboardFocus;
         _ = &platform.Window.setLayerSize;
         _ = &platform.Window.setInputRegion;

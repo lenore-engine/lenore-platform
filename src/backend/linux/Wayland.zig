@@ -15,14 +15,20 @@ const zwp_constraints = @import("wl/protocol/pointer_constraints_unstable_v1.zig
 const zwp_relative = @import("wl/protocol/relative_pointer_unstable_v1.zig");
 const wp_cursor = @import("wl/protocol/cursor_shape_v1.zig");
 const zwlr = @import("wl/protocol/wlr_layer_shell_unstable_v1.zig");
+const ext_lock = @import("wl/protocol/ext_session_lock_v1.zig");
+const Outputs = @import("wl/outputs.zig").Outputs;
+const session_lock = @import("wl/session_lock.zig");
 const seat_module = @import("wl/seat.zig");
 const wl_posix = @import("wl/posix.zig");
 
 // Native Wayland backend.
 //
 // A connection, its surfaces, and one seat. A surface is a toplevel, a layer
-// surface or a popup, and each way its configure sequence turns into SurfaceMetrics here; everything a person operates lives in wl/seat.zig, which
-// routes by surface back into the window that owns it.
+// surface, a popup or a lock surface, and each way its configure sequence
+// turns into SurfaceMetrics here; everything a person operates lives in
+// wl/seat.zig, which routes by surface back into the window that owns it.
+// The outputs and the session lock keep their state in wl/outputs.zig and
+// wl/session_lock.zig.
 //
 // Two lifetimes decide the shape of everything below, and both come from the
 // contract in window.zig rather than from Wayland.
@@ -69,6 +75,9 @@ pub const Connection = struct {
     data_devices: ?*wl.DataDeviceManager = null,
     layer_shell: ?*zwlr.ZwlrLayerShellV1 = null,
     shm: ?*wl.Shm = null,
+
+    outputs: Outputs = .{},
+    session_lock: session_lock.Lock = .{},
 
     // Bound during the registry sweep, then made into the seat below. The two
     // are separate because a seat listener needs the address the seat will keep
@@ -192,11 +201,21 @@ fn onRegistry(_: *wl.Registry, event: wl.Registry.Event, connection: *Connection
             );
             connection.bindGlobal(zwlr.ZwlrLayerShellV1, &connection.layer_shell, global.name, interface, global.version);
             connection.bindGlobal(wl.Shm, &connection.shm, global.name, interface, global.version);
+            connection.bindGlobal(
+                ext_lock.ExtSessionLockManagerV1,
+                &connection.session_lock.manager,
+                global.name,
+                interface,
+                global.version,
+            );
+            if (std.mem.eql(u8, interface, std.mem.span(wl.Output.interface.name)))
+                connection.outputs.add(connection.registry, global.name, global.version);
         },
-        // Nothing bound here is ever removed by a compositor in practice, and
-        // reacting would mean tearing down a live window. A global that goes
-        // away is noticed as the protocol error on the next request.
-        .global_remove => {},
+        // Outputs come and go with monitors. Nothing else bound here is ever
+        // removed by a compositor in practice, and reacting would mean
+        // tearing down a live window. Such a global going away is noticed as
+        // the protocol error on the next request.
+        .global_remove => |removed| connection.outputs.remove(removed.name),
     }
 }
 
@@ -271,6 +290,8 @@ pub const Platform = struct {
     pub fn deinit(self: *Platform) void {
         const connection = self.connection;
         if (connection.seat) |*seat| seat.deinit();
+        connection.session_lock.deinit();
+        connection.outputs.deinit();
         // wl_shm.release exists from version 2.
         if (connection.shm) |shm| {
             if (shm.proxy().version() >= wl.Shm.since.release)
@@ -445,12 +466,18 @@ pub const Platform = struct {
             .toplevel => |role| role.xdg_surface,
             .popup => |role| role.xdg_surface,
             .layer => null,
+            // ext-session-lock-v1 gives a lock surface no popups, and a
+            // locked compositor shows nothing but lock surfaces
+            // (ext_session_lock_v1). What would be a menu is drawn inside it.
+            .lock => return error.WindowCreationFailed,
         };
         const popup = xdg_surface.getPopup(xdg_parent, positioner) catch return error.WindowCreationFailed;
         errdefer popup.destroy();
         switch (parent.role) {
             .layer => |layer_surface| layer_surface.getPopup(popup),
             .toplevel, .popup => {},
+            // Refused above.
+            .lock => unreachable,
         }
 
         const grabbed = options.grab and grab: {
@@ -466,6 +493,7 @@ pub const Platform = struct {
                     break :grab false;
                 },
                 .toplevel, .layer => {},
+                .lock => unreachable,
             }
             // Before the first commit, because a grab on a mapped popup is
             // the invalid_grab protocol error (xdg_popup.error).
@@ -488,6 +516,53 @@ pub const Platform = struct {
             .preferred = options.size,
             .logical = options.size,
             .pending_logical = options.size,
+        };
+    }
+
+    pub fn outputs(self: *Platform) []const window.Output {
+        return self.connection.outputs.items();
+    }
+
+    pub fn lockSession(self: *Platform) window.SessionLockError!void {
+        return self.connection.session_lock.request();
+    }
+
+    pub fn sessionLock(self: *Platform) window.SessionLock {
+        return self.connection.session_lock.state;
+    }
+
+    pub fn unlockSession(self: *Platform) window.UnlockSessionError!void {
+        const connection = self.connection;
+        if (!try connection.session_lock.release()) return;
+        if (connection.lost) return;
+        // The sync the protocol asks of a client that may end right after
+        // (ext_session_lock_v1.unlock_and_destroy). A round trip is that
+        // sync, waited for, and the events it brings are dispatched as a
+        // pump would.
+        _ = client.roundtrip(connection.display) catch return connection.fail();
+    }
+
+    pub fn createLockSurface(self: *Platform, output: window.OutputId) window.CreateLockSurfaceError!Window {
+        const connection = self.connection;
+        // Platform.init refuses a connection without wl_compositor.
+        const compositor = connection.compositor.?;
+        const made = try connection.session_lock.createSurface(compositor, &connection.outputs, output);
+        const scaling: Scaling = .init(connection, made.surface);
+
+        // The size is unknown until the configure, which is the only one
+        // that counts. Until then the window holds the smallest extent there
+        // is, and nothing may be drawn: a buffer before the first configure
+        // is a protocol error (ext_session_lock_v1.get_lock_surface).
+        const unknown: Extent2D = .{ .width = 1, .height = 1 };
+        return .{
+            .connection = connection,
+            .surface = made.surface,
+            .role = .{ .lock = made.slot },
+            .viewport = scaling.viewport,
+            .fractional_scale = scaling.fractional_scale,
+            .preferred = unknown,
+            .logical = unknown,
+            .pending_logical = unknown,
         };
     }
 
@@ -750,6 +825,7 @@ const Role = union(enum) {
         // needs before it may ask for one.
         grabbed: bool,
     },
+    lock: *session_lock.Surface,
 };
 
 pub const Window = struct {
@@ -826,6 +902,7 @@ pub const Window = struct {
                 role.popup.destroy();
                 role.xdg_surface.destroy();
             },
+            .lock => |slot| slot.destroy(),
         }
         self.surface.destroy();
         self.* = undefined;
@@ -859,15 +936,27 @@ pub const Window = struct {
                     role.xdg_surface.setListener(*Window, onXdgSurface, self);
                     role.popup.setListener(*Window, onPopup, self);
                 },
+                // Its listener was set when it was made, and holds what
+                // arrived since.
+                .lock => |slot| slot.window = self,
             }
             if (self.fractional_scale) |scale| scale.setListener(*Window, onFractionalScale, self);
             self.listening = true;
 
-            // A surface with a role is configured in answer to a commit, and
-            // this is the only commit this backend sends: everything after it
-            // rides on the commit that presents a frame, so that a new size and
-            // the buffer drawn for it are applied together.
-            self.surface.commit();
+            switch (self.role) {
+                // A surface with a role is configured in answer to a commit,
+                // and this is the only commit this backend sends: everything
+                // after it rides on the commit that presents a frame, so that
+                // a new size and the buffer drawn for it are applied together.
+                .toplevel, .layer, .popup => self.surface.commit(),
+                // A lock surface is configured without one, and a commit
+                // before its first ack_configure is a protocol error
+                // (ext_session_lock_surface_v1).
+                .lock => |slot| if (slot.early) |early| {
+                    slot.early = null;
+                    self.configureLock(early);
+                },
+            }
             self.awaitConfigure();
         }
 
@@ -891,10 +980,11 @@ pub const Window = struct {
     pub fn setFullscreen(self: *Window, fullscreen: bool) void {
         switch (self.role) {
             .toplevel => |role| if (fullscreen) role.toplevel.setFullscreen(null) else role.toplevel.unsetFullscreen(),
-            // A layer surface's extent is its anchors and its size, and a
-            // popup's is its positioner's. Neither protocol has a request
-            // that overrides them.
-            .layer, .popup => {},
+            // A layer surface's extent is its anchors and its size, a
+            // popup's is its positioner's, and a lock surface's is its
+            // output's. None of the protocols has a request that overrides
+            // them.
+            .layer, .popup, .lock => {},
         }
     }
 
@@ -906,7 +996,7 @@ pub const Window = struct {
                 // commit, and the state goes with that one.
                 if (self.listening) self.surface.commit();
             },
-            .toplevel, .popup => {},
+            .toplevel, .popup, .lock => {},
         }
     }
 
@@ -921,7 +1011,7 @@ pub const Window = struct {
                 layer_surface.setExclusiveZone(exclusiveZone(exclusive));
                 if (self.listening) self.surface.commit();
             },
-            .toplevel, .popup => {},
+            .toplevel, .popup, .lock => {},
         }
     }
 
@@ -937,7 +1027,7 @@ pub const Window = struct {
                 // that commits it.
                 if (self.configured) self.applyPending(null);
             },
-            .layer, .popup => {},
+            .layer, .popup, .lock => {},
         }
     }
 
@@ -1080,6 +1170,7 @@ pub const Window = struct {
                 .toplevel => |role| role.xdg_surface.ackConfigure(configure),
                 .layer => |layer_surface| layer_surface.ackConfigure(configure),
                 .popup => |role| role.xdg_surface.ackConfigure(configure),
+                .lock => |slot| slot.ack(configure),
             }
             self.configured = true;
             // A new size reaches the compositor with the frame the metrics
@@ -1091,11 +1182,38 @@ pub const Window = struct {
             // aspect answered with the same size stalled at every step
             // (measured). A commit with no new buffer keeps the picture and
             // carries the acknowledgement.
-            if (!changed) self.surface.commit();
+            //
+            // Not on a lock surface. Its configures follow its output rather
+            // than a resize, and a commit before its first buffer is the
+            // null_buffer protocol error where a compositor reads "committed
+            // with a null buffer" to include no buffer yet
+            // (ext_session_lock_surface_v1.error); whether one was presented
+            // is the graphics device's business and unknown here.
+            if (!changed and self.role != .lock) self.surface.commit();
         }
         if (changed) self.submitMetrics();
     }
+
+    // A lock surface's configure: an exact size (ext_session_lock_surface_v1
+    // .configure). A zero there is outside the protocol's meaning and is
+    // held in range like any other.
+    pub fn configureLock(self: *Window, configure: session_lock.Configure) void {
+        self.pending_logical = viewportExtent(configure.width, configure.height);
+        self.applyPending(configure.serial);
+    }
 };
+
+// A size from a configure, held to what the viewport takes as a destination:
+// signed and not zero (viewporter.xml, wp_viewport.set_destination). Both
+// ends come from outside, from the compositor or from a fallback to the
+// caller's preferred size.
+fn viewportExtent(width: u32, height: u32) Extent2D {
+    const largest = std.math.maxInt(i32);
+    return .{
+        .width = std.math.clamp(width, 1, largest),
+        .height = std.math.clamp(height, 1, largest),
+    };
+}
 
 fn scalePixels(logical: u32, scale: u32) u32 {
     const scaled = (@as(u64, logical) * scale + scale_denominator / 2) / scale_denominator;
@@ -1188,17 +1306,11 @@ fn onLayerSurface(
             // (zwlr_layer_surface_v1.configure), which already said what it
             // wanted when it set its size.
             //
-            // Both ends are clamped because both come from outside. The
-            // viewport takes a signed destination and refuses a zero one
-            // (viewporter.xml, wp_viewport.set_destination), and a compositor
-            // may answer zero on the very axis the client left to it.
-            const largest = std.math.maxInt(i32);
+            // A compositor may answer zero on the very axis the client left
+            // to it, so the fallback is held in range too.
             const width = if (configure.width > 0) configure.width else self.preferred.width;
             const height = if (configure.height > 0) configure.height else self.preferred.height;
-            self.pending_logical = .{
-                .width = std.math.clamp(width, 1, largest),
-                .height = std.math.clamp(height, 1, largest),
-            };
+            self.pending_logical = viewportExtent(width, height);
             self.applyPending(configure.serial);
         },
         // The output went away or the user dismissed the surface, and the
@@ -1217,15 +1329,9 @@ fn onPopup(_: *xdg.Popup, event: xdg.Popup.Event, self: *Window) void {
             // geometry's, which is the whole surface because nothing here
             // sets one. A non-positive size is not in the protocol and falls
             // back to the one asked for.
-            // The viewport takes a signed destination, so the fallback is
-            // held to the same ceiling as what the compositor can send.
-            const largest = std.math.maxInt(i32);
             const width: u32 = if (configure.width > 0) @intCast(configure.width) else self.preferred.width;
             const height: u32 = if (configure.height > 0) @intCast(configure.height) else self.preferred.height;
-            self.pending_logical = .{
-                .width = std.math.clamp(width, 1, largest),
-                .height = std.math.clamp(height, 1, largest),
-            };
+            self.pending_logical = viewportExtent(width, height);
         },
         // Dismissed by the compositor and already unmapped, and the client is
         // to destroy it (xdg_popup.popup_done).

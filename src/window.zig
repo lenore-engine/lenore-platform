@@ -281,6 +281,60 @@ pub const PopupOptions = struct {
     }
 };
 
+// How many outputs are followed at once. A laptop docked to two monitors has
+// three; the rest is slack. An output announced past this is not followed,
+// and says so in the log.
+pub const max_outputs = 8;
+
+// The longest output name kept. The protocol sets no limit, and the ones
+// compositors send are a few bytes ("eDP-1", "HDMI-A-1"). A longer one is
+// kept as no name at all rather than cut, because a cut name could equal
+// another output's.
+pub const max_output_name = 32;
+
+// This process's number for an output, given when the compositor announces
+// it and never given to another while the platform lives. The compositor's
+// own number for the global is unique only among those present (wayland.xml,
+// wl_registry.bind), so a monitor unplugged and another plugged in could be
+// taken for one if that were used.
+pub const OutputId = enum(u32) { _ };
+
+// A monitor the desktop is shown on.
+pub const Output = struct {
+    id: OutputId,
+    name_bytes: [max_output_name]u8 = undefined,
+    name_len: u8 = 0,
+
+    // The compositor's name for it, such as "eDP-1", unique among the outputs
+    // present and not promised to last past the compositor's run
+    // (wayland.xml, wl_output.name). Empty until the compositor has said it,
+    // and always against a compositor below version 4 of wl_output, which
+    // has no such event.
+    pub fn name(self: *const Output) []const u8 {
+        return self.name_bytes[0..self.name_len];
+    }
+};
+
+// Where this process's session lock stands (ext-session-lock-v1.xml).
+pub const SessionLock = enum {
+    // None asked for, or the last one let go.
+    none,
+    // Asked for, and the compositor has not answered yet. It may wait for a
+    // lock surface on every output before it answers, up to a limit of its
+    // own (ext_session_lock_v1).
+    pending,
+    // Every output shows a lock surface or a blank, the rest of the desktop
+    // is hidden and takes no input, and this lasts until `unlockSession`.
+    // The compositor answers so only after a locked frame has been presented
+    // on every output (ext_session_lock_v1.locked), so this is the moment a
+    // sleep may go ahead.
+    locked,
+    // The compositor refused the lock, because another client holds one, or
+    // ended it by a way of unlocking of its own (ext_session_lock_v1.finished).
+    // Lock surfaces are no longer shown. `unlockSession` lets it go.
+    finished,
+};
+
 // `disabled` is pointer capture: the cursor is hidden and its position becomes
 // unbounded, which is what gameplay camera control reads.
 pub const CursorMode = enum { normal, disabled };
@@ -296,6 +350,34 @@ pub const CreateLayerSurfaceError = error{
 };
 pub const CreatePopupError = error{
     InvalidPopupSize,
+    WindowCreationFailed,
+};
+pub const SessionLockError = error{
+    // The compositor does not offer ext-session-lock-v1.
+    SessionLockUnavailable,
+    // This process has a lock that is not let go: pending, locked or
+    // finished. A second one would be refused by the compositor in any case
+    // (ext_session_lock_v1.finished).
+    AlreadyLocking,
+    // The client library could not allocate the lock object.
+    SessionLockFailed,
+};
+pub const UnlockSessionError = error{
+    // The compositor has not answered yet. A lock that has been answered
+    // `locked` may only go by unlocking, and destroying it is then a protocol
+    // error (ext_session_lock_v1.destroy). The answer may already be on its
+    // way, so a pending lock cannot be withdrawn safely, and is let go once
+    // it is `locked` or `finished`.
+    LockPending,
+};
+pub const CreateLockSurfaceError = error{
+    // The lock is `none` or `finished`.
+    NotLocking,
+    // No output present has this id.
+    UnknownOutput,
+    // The output already has a surface of this lock, which is a protocol
+    // error (ext_session_lock_v1.error.duplicate_output).
+    DuplicateOutput,
     WindowCreationFailed,
 };
 pub const CursorModeError = error{CursorModeUnavailable};
@@ -384,6 +466,83 @@ pub const Platform = struct {
     pub fn createPopup(self: *Platform, parent: *Window, options: PopupOptions) CreatePopupError!Window {
         try options.validate();
         return .{ .impl = try self.impl.createPopup(&parent.impl, options) };
+    }
+
+    // The outputs present, in the order they were announced. Their names
+    // point into the platform and hold until the next wait.
+    //
+    // Outputs come and go only inside a wait, and nothing reports it. An
+    // application that keeps something per output, such as a lock surface,
+    // compares this with what it keeps after each wait, which costs nothing
+    // next to the wait itself at these counts.
+    // DECIDE: compared by the caller, or a change counter here, or an event.
+    // The Input ring is a window's, and an output belongs to none.
+    //
+    // Only a backend whose desktop has such a thing declares this, so calling
+    // it on another target does not compile.
+    pub fn outputs(self: *Platform) []const Output {
+        return self.impl.outputs();
+    }
+
+    // Asks the compositor to lock the session. Its answer arrives inside a
+    // later wait, as `sessionLock` turning `locked` or `finished`.
+    //
+    // Lock surfaces are to be made at once, one per output
+    // (`createLockSurface`), and drawn: a compositor may hold its answer
+    // until each output has one, and blanks the outputs without them when it
+    // stops waiting (ext_session_lock_v1). An output announced while the lock
+    // stands is to get one as well.
+    //
+    // If this process ends while locked, the session stays locked: the
+    // compositor must not unlock it (ext_session_lock_v1). Whether another
+    // client may take the lock over is the compositor's policy.
+    //
+    // Only a backend whose desktop has such a thing declares this, so calling
+    // it on another target does not compile.
+    pub fn lockSession(self: *Platform) SessionLockError!void {
+        return self.impl.lockSession();
+    }
+
+    pub fn sessionLock(self: *Platform) SessionLock {
+        return self.impl.sessionLock();
+    }
+
+    // Lets the lock go: unlocks the session when it is `locked`, and only
+    // forgets it when it is `finished`. Nothing happens at `none`.
+    //
+    // An unlock is followed by a round trip, so it has reached the compositor
+    // by the time this returns: whatever comes after, a protocol error that
+    // ends the connection or the process ending, cannot leave the session
+    // locked (ext_session_lock_v1.unlock_and_destroy).
+    //
+    // Lock surfaces go after this, not before. One destroyed while the
+    // session is locked leaves a solid colour on its output
+    // (ext_session_lock_surface_v1.destroy).
+    //
+    // Only a backend whose desktop has such a thing declares this, so calling
+    // it on another target does not compile.
+    pub fn unlockSession(self: *Platform) UnlockSessionError!void {
+        return self.impl.unlockSession();
+    }
+
+    // The surface `output` shows while the session is locked, made while the
+    // lock is `pending` or `locked`.
+    //
+    // It is a Window. Its size is the compositor's and exact: it arrives as
+    // SurfaceMetrics, and a frame presented at another size after it is a
+    // protocol error that ends the connection
+    // (ext_session_lock_surface_v1.configure). It has no anchors, size or
+    // keyboard setting of its own, so the methods for those ignore it, and
+    // the compositor gives the keyboard to the lock surfaces as it sees fit.
+    //
+    // When `outputs` no longer has `output`, the window is to be destroyed
+    // at once (ext_session_lock_surface_v1.destroy recommends it). Otherwise
+    // it goes after `unlockSession`.
+    //
+    // Only a backend whose desktop has such a thing declares this, so calling
+    // it on another target does not compile.
+    pub fn createLockSurface(self: *Platform, output: OutputId) CreateLockSurfaceError!Window {
+        return .{ .impl = try self.impl.createLockSurface(output) };
     }
 
     // Drains pending events into the ring. Returns without waiting.
@@ -496,9 +655,9 @@ pub const Window = struct {
     // surface, such as the size of a configure whose frame has not been drawn
     // yet, which then shows the old picture at the new size until it is.
     //
-    // A window or a popup has no such state, and ignores this. Only a backend
-    // whose desktop has layer surfaces declares it, so calling it on another
-    // target does not compile.
+    // A window, a popup or a lock surface has no such state, and ignores
+    // this. Only a backend whose desktop has layer surfaces declares it, so
+    // calling it on another target does not compile.
     pub fn setKeyboardFocus(self: *Window, focus: KeyboardFocus) void {
         self.impl.setKeyboardFocus(focus);
     }
@@ -514,9 +673,9 @@ pub const Window = struct {
     // other pending state. The size the compositor then assigns arrives as
     // SurfaceMetrics, through the configure that answers the commit.
     //
-    // A window or a popup has no such state, and ignores this. Only a backend
-    // whose desktop has layer surfaces declares it, so calling it on another
-    // target does not compile.
+    // A window, a popup or a lock surface has no such state, and ignores
+    // this. Only a backend whose desktop has layer surfaces declares it, so
+    // calling it on another target does not compile.
     pub fn setLayerSize(self: *Window, size: Extent2D, exclusive: ExclusiveZone) error{InvalidLayerSize}!void {
         return self.impl.setLayerSize(size, exclusive);
     }
@@ -549,9 +708,10 @@ pub const Window = struct {
     // (xdg-shell.xml, xdg_toplevel.configure). Otherwise they wait for the
     // window to float again.
     //
-    // A layer surface or a popup has its size from its anchors or its
-    // positioner, and ignores this. Only a backend whose desktop has such a
-    // thing declares it, so calling it on another target does not compile.
+    // A layer surface, a popup or a lock surface has its size from its
+    // anchors, its positioner or its output, and ignores this. Only a
+    // backend whose desktop has such a thing declares it, so calling it on
+    // another target does not compile.
     pub fn setAspect(self: *Window, aspect: ?Aspect) void {
         self.impl.setAspect(aspect);
     }
