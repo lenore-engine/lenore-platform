@@ -474,9 +474,9 @@ pub const Platform = struct {
     // Outputs come and go only inside a wait, and nothing reports it. An
     // application that keeps something per output, such as a lock surface,
     // compares this with what it keeps after each wait, which costs nothing
-    // next to the wait itself at these counts.
-    // DECIDE: compared by the caller, or a change counter here, or an event.
-    // The Input ring is a window's, and an output belongs to none.
+    // next to the wait itself at these counts: at most `max_outputs` ids.
+    // A change counter or an event would be API for that comparison alone,
+    // and the Input ring is a window's, which an output belongs to none of.
     //
     // Only a backend whose desktop has such a thing declares this, so calling
     // it on another target does not compile.
