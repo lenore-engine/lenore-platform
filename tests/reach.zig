@@ -28,6 +28,8 @@ test "the window-facing surface is compiled" {
         _ = &platform.Window.setInputRegion;
         _ = &platform.Window.setAspect;
         _ = &platform.Window.showPixels;
+        _ = &platform.Window.requestFrame;
+        _ = &platform.Window.framePending;
         _ = &platform.Platform.waitEventsWith;
     }
     _ = &platform.Platform.pollEvents;

@@ -398,6 +398,13 @@ pub const ShowPixelsError = error{
     // made or handed over.
     SharedMemoryFailed,
 };
+pub const RequestFrameError = error{
+    // Before captureInput, where the window's address may still move and
+    // nothing could be told of the answer.
+    NotCaptured,
+    // The client library could not allocate the callback object.
+    FrameRequestFailed,
+};
 
 pub const ClipboardError = error{
     // Nothing on the clipboard, or nothing on it that is text. An ordinary
@@ -738,6 +745,32 @@ pub const Window = struct {
     pub fn showPixels(self: *Window, extent: Extent2D, pixels: []const u32) ShowPixelsError!void {
         try validatePixels(extent, pixels.len);
         return self.impl.showPixels(extent, pixels);
+    }
+
+    // Asks the compositor to say when it is a good time to draw the next
+    // frame, which is how an animation is paced: request, present, and draw
+    // again once `framePending` turns false.
+    //
+    // The request takes effect with the next commit (wayland.xml,
+    // wl_surface.frame), which is the one the frame presented after this
+    // makes. Nothing is committed here, so a request with no frame after it
+    // waits for whatever commits next.
+    //
+    // A compositor should not answer while the surface is not visible (the
+    // same request's description), so a pending request can last as long as
+    // the surface stays hidden. Anything that must be drawn regardless is
+    // drawn without waiting for it. A request made while one is pending adds
+    // nothing and is not an error.
+    //
+    // Only a backend whose desktop paces frames this way declares it, so
+    // calling it on another target does not compile.
+    pub fn requestFrame(self: *Window) RequestFrameError!void {
+        return self.impl.requestFrame();
+    }
+
+    // Whether a `requestFrame` is still waiting for its answer.
+    pub fn framePending(self: *const Window) bool {
+        return self.impl.framePending();
     }
 
     // The clipboard's text, copied into `buffer`.

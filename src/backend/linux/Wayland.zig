@@ -885,10 +885,16 @@ pub const Window = struct {
     // leave nothing to read on a surface not yet drawn.
     shown: ?*wl.Buffer = null,
 
+    // The frame callback requestFrame made, until its done arrives.
+    frame_callback: ?*wl.Callback = null,
+
     pub fn deinit(self: *Window) void {
         self.connection.unregister(self);
         self.input = null;
         if (self.shown) |buffer| buffer.destroy();
+        // wl_callback has no destructor request (wayland.xml), so an
+        // unanswered one is dropped on this side only.
+        if (self.frame_callback) |callback| callback.proxy().destroy();
         if (self.fractional_scale) |scale| scale.destroy();
         if (self.viewport) |viewport| viewport.destroy();
         switch (self.role) {
@@ -1094,6 +1100,20 @@ pub const Window = struct {
         self.shown = buffer;
     }
 
+    pub fn requestFrame(self: *Window) window.RequestFrameError!void {
+        // The listener holds this address, which stops moving at
+        // captureInput.
+        if (!self.listening) return error.NotCaptured;
+        if (self.frame_callback != null) return;
+        const callback = self.surface.frame() catch return error.FrameRequestFailed;
+        callback.setListener(*Window, onFrame, self);
+        self.frame_callback = callback;
+    }
+
+    pub fn framePending(self: *const Window) bool {
+        return self.frame_callback != null;
+    }
+
     pub fn clipboardText(self: *Window, buffer: []u8) window.ClipboardError![]const u8 {
         const seat = if (self.connection.seat) |*value| value else return error.ClipboardUnavailable;
         return seat.clipboardText(buffer);
@@ -1253,6 +1273,18 @@ fn onBuffer(buffer: *wl.Buffer, event: wl.Buffer.Event, self: *Window) void {
         .release => if (self.shown == buffer) {
             buffer.destroy();
             self.shown = null;
+        },
+    }
+}
+
+fn onFrame(callback: *wl.Callback, event: wl.Callback.Event, self: *Window) void {
+    switch (event) {
+        // The compositor destroys the object once it has fired (wayland.xml,
+        // wl_surface.frame), and the proxy goes with it. The time it carries
+        // has an undefined base and is not used.
+        .done => {
+            callback.proxy().destroy();
+            self.frame_callback = null;
         },
     }
 }
