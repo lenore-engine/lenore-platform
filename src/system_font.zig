@@ -61,6 +61,19 @@ pub const Request = struct {
 
     weight: Weight = .regular,
     italic: bool = false,
+
+    // A face drawn only at fixed sizes is acceptable, at about this many
+    // pixels. Null asks for a scalable face, which any size can be drawn at.
+    //
+    // With a size, fontconfig is asked for it rather than for scalability, so
+    // of a family's bitmap faces the one whose strike is nearest wins. A style
+    // in the pattern does not pick one: measured with fontconfig 2.18.3 on a
+    // family of a 13 and a 26 pixel face, `fc-match` answers style HiDpi with
+    // the 13, pixel size 26 with the 26 and pixel size 17 with the 13. A
+    // scalable face of the family still matches at any size.
+    // DirectWrite opens no bitmap faces, so the Windows backend reads only
+    // the fields above.
+    strike: ?u32 = null,
 };
 
 // How a display's colour stripes are laid out, in fontconfig's own numbering
@@ -169,10 +182,13 @@ fn findFontconfig(buffer: []u8, request: Request) Error!?Found {
     _ = fc.patternAddInteger(pattern, "weight", @backingInt(request.weight));
     _ = fc.patternAddInteger(pattern, "slant", if (request.italic) slant_italic else slant_roman);
     // A bitmap face has strikes at the sizes it was drawn at and nothing in
-    // between, so a rasteriser opened at an arbitrary pixel size fails on one.
-    // Scalability is the property that matters here; which outline format it is
-    // in is FreeType's business.
-    _ = fc.patternAddBool(pattern, "scalable", 1);
+    // between, so unless the caller takes one at about a size, scalability is
+    // the property that matters; which outline format it is in is FreeType's
+    // business.
+    if (request.strike) |pixels|
+        _ = fc.patternAddDouble(pattern, "pixelsize", @floatFromInt(pixels))
+    else
+        _ = fc.patternAddBool(pattern, "scalable", 1);
 
     // The two together are what makes this a question about the host rather
     // than about the pattern. The first applies the configuration's rules,
@@ -297,6 +313,7 @@ const Fontconfig = struct {
     patternAddString: *const fn (*Pattern, [*:0]const u8, [*:0]const u8) callconv(.c) c_int,
     patternAddInteger: *const fn (*Pattern, [*:0]const u8, c_int) callconv(.c) c_int,
     patternAddBool: *const fn (*Pattern, [*:0]const u8, c_int) callconv(.c) c_int,
+    patternAddDouble: *const fn (*Pattern, [*:0]const u8, f64) callconv(.c) c_int,
     configSubstitute: *const fn (*Config, *Pattern, c_int) callconv(.c) c_int,
     defaultSubstitute: *const fn (*Pattern) callconv(.c) void,
     fontMatch: *const fn (*Config, *Pattern, *c_int) callconv(.c) ?*Pattern,
