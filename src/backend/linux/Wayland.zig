@@ -1059,8 +1059,35 @@ pub const Window = struct {
         if (!self.configured) return error.Unconfigured;
         const current = self.framebufferExtent();
         if (extent.width != current.width or extent.height != current.height) return error.StaleExtent;
-        const shm = self.connection.shm orelse return error.SharedMemoryFailed;
 
+        // xrgb8888 is one of the two formats every compositor takes
+        // (wayland.xml, wl_shm.format).
+        // The buffer is the configured size in pixels, so the viewport set
+        // when the configure was applied, or the integer buffer scale, maps
+        // it onto the logical rectangle unchanged.
+        try self.attachShared(extent, pixels, .xrgb8888);
+    }
+
+    pub fn showClear(self: *Window) window.ShowClearError!void {
+        if (!self.configured) return error.Unconfigured;
+        // The viewport set when the configure was applied stretches the one
+        // pixel over the logical rectangle (viewporter.xml, wp_viewport: with
+        // no source rectangle the whole buffer is the source, scaled to the
+        // destination size). Without a viewport the surface would take the
+        // buffer's size.
+        if (self.viewport == null) return error.NoViewport;
+        // argb8888 is the other format every compositor takes (wayland.xml,
+        // wl_shm.format), and a zero alpha shows nothing.
+        const clear = [_]u32{0};
+        self.attachShared(.{ .width = 1, .height = 1 }, &clear, .argb8888) catch |err| switch (err) {
+            error.SharedMemoryFailed => return error.SharedMemoryFailed,
+        };
+    }
+
+    // `pixels`, `extent` large, in memory shared with the compositor,
+    // attached and committed in place of what the surface showed.
+    fn attachShared(self: *Window, extent: Extent2D, pixels: []const u32, format: wl.Shm.Format) error{SharedMemoryFailed}!void {
+        const shm = self.connection.shm orelse return error.SharedMemoryFailed;
         const size = pixels.len * @sizeOf(u32);
         const fd = try sharedMemory(pixels, size);
         // libwayland duplicates a descriptor as the request is marshalled
@@ -1071,20 +1098,15 @@ pub const Window = struct {
         // The memory stays for as long as a buffer made from it does
         // (wayland.xml, wl_shm_pool.destroy).
         defer pool.destroy();
-        // xrgb8888 is one of the two formats every compositor takes
-        // (wayland.xml, wl_shm.format).
         const buffer = pool.createBuffer(
             0,
             @intCast(extent.width),
             @intCast(extent.height),
             @intCast(extent.width * @sizeOf(u32)),
-            .xrgb8888,
+            format,
         ) catch return error.SharedMemoryFailed;
         buffer.setListener(*Window, onBuffer, self);
 
-        // The buffer is the configured size in pixels, so the viewport set
-        // when the configure was applied, or the integer buffer scale, maps
-        // it onto the logical rectangle unchanged.
         self.surface.attach(buffer, 0, 0);
         const whole = std.math.maxInt(i32);
         if (self.surface.proxy().version() >= wl.Surface.since.damageBuffer)

@@ -383,6 +383,14 @@ pub const CreateLockSurfaceError = error{
 pub const CursorModeError = error{CursorModeUnavailable};
 // The client library could not allocate the region object.
 pub const InputRegionError = error{InputRegionFailed};
+pub const ShowClearError = error{
+    // As for `showPixels`.
+    Unconfigured,
+    SharedMemoryFailed,
+    // The compositor offers no viewport, without which one pixel cannot be
+    // stretched over the surface (viewporter.xml).
+    NoViewport,
+};
 pub const ShowPixelsError = error{
     // Not one pixel for each of `extent`, or more than can be shared.
     InvalidPixels,
@@ -745,6 +753,17 @@ pub const Window = struct {
     pub fn showPixels(self: *Window, extent: Extent2D, pixels: []const u32) ShowPixelsError!void {
         try validatePixels(extent, pixels.len);
         return self.impl.showPixels(extent, pixels);
+    }
+
+    // Shows nothing over the whole surface: one transparent pixel stretched
+    // across it, which costs four bytes whatever the surface's size. A
+    // surface that is only there to take the pointer, such as one that
+    // catches clicks outside a panel, shows this. As with `showPixels`, a
+    // surface takes its content from this or from a graphics device, never
+    // both, and only a backend whose desktop shares memory with its
+    // compositor declares it.
+    pub fn showClear(self: *Window) ShowClearError!void {
+        return self.impl.showClear();
     }
 
     // Asks the compositor to say when it is a good time to draw the next
