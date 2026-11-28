@@ -585,16 +585,22 @@ pub const Platform = struct {
     // source's `ready` says on return what woke it, and all of them are clear
     // when it was the platform's own events or the time.
     //
-    // At most `max_wait_sources`. Only a backend whose system waits on
-    // descriptors declares this, so calling it on another target does not
-    // compile.
-    pub fn waitEventsWith(self: *Platform, seconds: ?f64, sources: []WaitSource) void {
-        self.impl.waitEventsWith(seconds, sources);
+    // `slots` is where the wait is assembled, the caller's so that it sizes
+    // it for the sources it has: `waitSlots(sources.len)` of them. Only a
+    // backend whose system waits on descriptors declares this, so calling it
+    // on another target does not compile.
+    pub fn waitEventsWith(self: *Platform, seconds: ?f64, sources: []WaitSource, slots: []WaitSlot) void {
+        self.impl.waitEventsWith(seconds, sources, slots);
     }
 };
 
-// A handful: a shell holds two buses and a socket or two of its own.
-pub const max_wait_sources = 8;
+// One descriptor's place in a wait: the platform's own events take one, and
+// each source one more.
+pub const WaitSlot = backend.WaitSlot;
+
+pub fn waitSlots(sources: usize) usize {
+    return sources + 1;
+}
 
 pub const WaitSource = struct {
     fd: std.posix.fd_t,

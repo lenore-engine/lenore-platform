@@ -5,6 +5,10 @@ const input = @import("input.zig");
 pub const Extent2D = @import("types.zig").Extent2D;
 pub const Clock = @import("clock.zig").Clock;
 
+// SPA POD, the format PipeWire's messages and parameters are written in: the
+// audio backend's stream format, and a native-protocol client's messages.
+pub const spa_pod = @import("spa_pod.zig");
+
 pub const SystemFont = @import("system_font.zig").Found;
 pub const SystemFontError = @import("system_font.zig").Error;
 pub const SystemFontHintStyle = @import("system_font.zig").HintStyle;
@@ -38,7 +42,8 @@ pub const max_outputs = window.max_outputs;
 pub const max_output_name = window.max_output_name;
 pub const SessionLock = window.SessionLock;
 pub const WaitSource = window.WaitSource;
-pub const max_wait_sources = window.max_wait_sources;
+pub const WaitSlot = window.WaitSlot;
+pub const waitSlots = window.waitSlots;
 pub const CursorMode = window.CursorMode;
 pub const InitError = window.InitError;
 pub const CreateWindowError = window.CreateWindowError;
@@ -81,8 +86,7 @@ pub const Payload = events.Payload;
 pub const Event = events.Event;
 
 // The Wayland transport itself, for an application that speaks a protocol this
-// module has no contract for: a desktop shell reading the compositor's
-// workspaces. What the display is cast from is `NativeDisplay.wayland`, and a
+// module has no contract for, such as the compositor's workspaces. What the display is cast from is `NativeDisplay.wayland`, and a
 // second registry on it is the application's own. Its events are dispatched by
 // `Platform`'s pump along with everything else, and its proxies are destroyed
 // before the platform is.
@@ -108,7 +112,7 @@ pub const AudioProcessFailure = @import("audio.zig").ProcessFailure;
 
 test {
     if (comptime @import("builtin").target.os.tag == .linux) {
-        _ = @import("backend/linux/pw/pod.zig");
+        _ = @import("backend/linux/pw/format.zig");
         _ = @import("backend/linux/pw/client.zig");
         _ = @import("backend/linux/PipeWire.zig");
     }

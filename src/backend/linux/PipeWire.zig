@@ -1,6 +1,6 @@
 const std = @import("std");
 const pw = @import("pw/client.zig");
-const pod = @import("pw/pod.zig");
+const pod = @import("pw/format.zig");
 
 pub const Format = pod.AudioFormat;
 pub const Channel = pod.Channel;
@@ -102,7 +102,7 @@ pub const Output = struct {
         // PipeWire 1.6.9 src/pipewire/stream.c: add_param allocates
         // sizeof(struct param) + SPA_POD_SIZE(param) and copies the POD, so
         // format may be local. pw_stream_connect ignores add_param's result:
-        // a malformed POD can be dropped without an error. pod.zig is therefore
+        // a malformed POD can be dropped without an error. format.zig is therefore
         // tested word for word against the SPA C builder.
         if (api.pw_stream_connect(self.stream, .output, pw.id_any, pw.autoconnect | pw.map_buffers | pw.rt_process, &params, params.len) < 0)
             return error.StreamConnectFailed;

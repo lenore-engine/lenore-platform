@@ -1,25 +1,19 @@
 const std = @import("std");
+const spa_pod = @import("../../../spa_pod.zig");
 
-// The format a PipeWire audio stream offers when it connects, written as SPA
-// POD words.
+// The format a PipeWire audio stream offers when it connects, written as an
+// SPA POD.
 //
 // SPA is header-only. Its builders are `static inline` C, and the variadic one
 // they all call, `spa_pod_builder_add`, comes out of translate-c as an extern
 // declaration that libpipewire does not export, so it cannot be linked. A POD
-// is a wire format rather than an API, and the words are written here directly,
-// in the order `spa_format_audio_raw_build` writes them
-// (spa/param/audio/raw-utils.h, PipeWire 1.6.9).
-//
-// Every POD is a header of two u32, the body size in bytes and the type,
-// followed by the body padded to 8 bytes (spa/pod/pod.h, SPA_POD_ALIGN). The
-// format is an object: its body is the object type and the parameter id, then a
-// series of properties, each a key, a flags word and a child POD.
+// is a wire format rather than an API, and it is written here with
+// `spa_pod.Writer`, in the order `spa_format_audio_raw_build` writes it
+// (spa/param/audio/raw-utils.h, PipeWire 1.6.9). The format is an object: its
+// body is the object type and the parameter id, then a series of properties,
+// each a key, a flags word and a child POD.
 
-// SPA_TYPE_* (spa/utils/type.h).
-const type_id: u32 = 3;
-const type_int: u32 = 4;
-const type_array: u32 = 13;
-const type_object: u32 = 15;
+// SPA_TYPE_OBJECT_Format (spa/utils/type.h).
 const type_object_format: u32 = 0x40003;
 
 // SPA_PARAM_EnumFormat (spa/param/param.h): the formats a stream can take, of
@@ -80,8 +74,8 @@ pub const AudioFormat = struct {
 const capacity = 4 + 5 * 6 + 6 + max_channels;
 
 pub const EnumFormat = struct {
-    words: [capacity]u32 align(8),
-    len: u32,
+    buffer: [capacity * @sizeOf(u32)]u8 align(8),
+    len: usize,
 
     // Rejects what `spa_format_audio_raw_build` would silently drop rather than
     // send: a zero rate or channel count, and more channels than SPA has
@@ -89,56 +83,44 @@ pub const EnumFormat = struct {
     pub fn init(format: AudioFormat) Error!EnumFormat {
         if (format.rate == 0 or format.rate > std.math.maxInt(i32)) return error.InvalidFormat;
         if (format.channels.len == 0 or format.channels.len > max_channels) return error.InvalidFormat;
-        const count: u32 = @intCast(format.channels.len);
 
-        // Every index below is in bounds by the count of `capacity`, given the
-        // channel limit just checked.
-        var self: EnumFormat = .{ .words = undefined, .len = 0 };
-        var at: usize = 0;
-        const w = &self.words;
-
-        // The object body size is known only at the end.
-        w[at..][0..4].* = .{ 0, type_object, type_object_format, param_enum_format };
-        at += 4;
-
-        const scalars = [_][3]u32{
-            .{ key_media_type, type_id, media_type_audio },
-            .{ key_media_subtype, type_id, media_subtype_raw },
-            .{ key_audio_format, type_id, audio_format_f32_planar },
-            .{ key_audio_rate, type_int, format.rate },
-            .{ key_audio_channels, type_int, count },
-        };
-        for (scalars) |s| {
-            w[at..][0..6].* = .{ s[0], 0, @sizeOf(u32), s[1], s[2], 0 };
-            at += 6;
-        }
-
-        // The array body is its child header followed by the elements, so its
-        // size counts that header but not the padding after the last element.
-        w[at..][0..6].* = .{ key_audio_position, 0, 8 + 4 * count, type_array, @sizeOf(u32), type_id };
-        at += 6;
-        for (format.channels) |channel| {
-            w[at] = @backingInt(channel);
-            at += 1;
-        }
-        if (at % 2 != 0) {
-            w[at] = 0;
-            at += 1;
-        }
-
-        w[0] = @intCast((at - 2) * @sizeOf(u32));
-        self.len = @intCast(at);
+        var self: EnumFormat = .{ .buffer = undefined, .len = 0 };
+        var out: spa_pod.Writer = .{ .buffer = &self.buffer };
+        // `capacity` counts every word below for the channel limit just
+        // checked, so no write runs out of room.
+        written(&out, format) catch unreachable;
+        self.len = out.len;
         return self;
+    }
+
+    fn written(out: *spa_pod.Writer, format: AudioFormat) spa_pod.WriteError!void {
+        const object = try out.beginObject(type_object_format, param_enum_format);
+        const ids = [_][2]u32{
+            .{ key_media_type, media_type_audio },
+            .{ key_media_subtype, media_subtype_raw },
+            .{ key_audio_format, audio_format_f32_planar },
+        };
+        for (ids) |pair| {
+            try out.property(pair[0]);
+            try out.id(pair[1]);
+        }
+        try out.property(key_audio_rate);
+        try out.int(@intCast(format.rate));
+        try out.property(key_audio_channels);
+        try out.int(@intCast(format.channels.len));
+        try out.property(key_audio_position);
+        try out.array(.id, Channel, format.channels);
+        try out.end(object);
     }
 
     // The POD as `pw_stream_connect` takes it. Points into `self`, which must
     // outlive the call.
     pub fn pod(self: *const EnumFormat) *align(8) const anyopaque {
-        return &self.words;
+        return &self.buffer;
     }
 
     pub fn bytes(self: *const EnumFormat) []align(8) const u8 {
-        return std.mem.sliceAsBytes(self.words[0..self.len]);
+        return self.buffer[0..self.len];
     }
 };
 

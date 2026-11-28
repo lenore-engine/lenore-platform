@@ -60,6 +60,9 @@ const allocator = std.heap.c_allocator;
 // slack; past it the window runs at the size the caller asked for and says so.
 const configure_round_trips = 2;
 
+// A wait is a poll(2) set.
+pub const WaitSlot = linux.pollfd;
+
 pub const Connection = struct {
     display: *wl.Display,
     registry: *wl.Registry,
@@ -567,19 +570,22 @@ pub const Platform = struct {
     }
 
     pub fn pollEvents(self: *Platform) void {
-        self.pump(.{ .timeout = 0 }, &.{});
+        var own_slot: [1]WaitSlot = undefined;
+        self.pump(.{ .timeout = 0 }, &.{}, &own_slot);
     }
 
     pub fn waitEvents(self: *Platform) void {
-        self.pump(.blocking, &.{});
+        var own_slot: [1]WaitSlot = undefined;
+        self.pump(.blocking, &.{}, &own_slot);
     }
 
-    pub fn waitEventsWith(self: *Platform, seconds: ?f64, sources: []window.WaitSource) void {
-        self.pump(if (seconds) |requested| timeoutOf(requested) else .blocking, sources);
+    pub fn waitEventsWith(self: *Platform, seconds: ?f64, sources: []window.WaitSource, slots: []WaitSlot) void {
+        self.pump(if (seconds) |requested| timeoutOf(requested) else .blocking, sources, slots);
     }
 
     pub fn waitEventsTimeout(self: *Platform, seconds: f64) void {
-        self.pump(timeoutOf(seconds), &.{});
+        var own_slot: [1]WaitSlot = undefined;
+        self.pump(timeoutOf(seconds), &.{}, &own_slot);
     }
 
     const Pump = union(enum) { blocking, timeout: u64 };
@@ -597,9 +603,14 @@ pub const Platform = struct {
     // One wait and one dispatch. It returns when the compositor has sent
     // something, when one of `sources` is ready, or when the time is up,
     // whichever is first.
-    fn pump(self: *Platform, mode: Pump, sources: []window.WaitSource) void {
-        std.debug.assert(sources.len <= window.max_wait_sources);
-        for (sources) |*source| source.ready = .{};
+    fn pump(self: *Platform, mode: Pump, all_sources: []window.WaitSource, slots: []WaitSlot) void {
+        for (all_sources) |*source| source.ready = .{};
+        // Too few slots is the caller's defect: a debug build stops at it, and
+        // otherwise the wait takes the sources that have a slot and leaves the
+        // rest unwatched for this turn.
+        std.debug.assert(slots.len >= window.waitSlots(all_sources.len));
+        if (slots.len == 0) return;
+        const sources = all_sources[0..@min(all_sources.len, slots.len - 1)];
 
         const connection = self.connection;
         if (connection.lost) return;
@@ -641,7 +652,7 @@ pub const Platform = struct {
 
         if (delivered != 0) wait = 0;
 
-        var fds: [1 + window.max_wait_sources]linux.pollfd = undefined;
+        const fds = slots[0..window.waitSlots(sources.len)];
         fds[0] = .{ .fd = client.descriptor(display), .events = linux.POLL.IN };
         for (sources, fds[1..][0..sources.len]) |source, *slot| {
             var events: i16 = 0;
@@ -649,7 +660,7 @@ pub const Platform = struct {
             if (source.write) events |= linux.POLL.OUT;
             slot.* = .{ .fd = source.fd, .events = events };
         }
-        for (fds[0 .. 1 + sources.len]) |*slot| slot.revents = 0;
+        for (fds) |*slot| slot.revents = 0;
 
         var limit: linux.timespec = undefined;
         if (wait) |ns| limit = .{
@@ -658,7 +669,7 @@ pub const Platform = struct {
         };
         // An interrupted or failed wait reports nothing ready, and the caller
         // comes round again as it would after a timeout.
-        const woken = linux.errno(linux.ppoll(&fds, 1 + sources.len, if (wait != null) &limit else null, null)) == .SUCCESS;
+        const woken = linux.errno(linux.ppoll(fds.ptr, fds.len, if (wait != null) &limit else null, null)) == .SUCCESS;
 
         // The announcement made above is settled one way or the other. An
         // error on the socket goes to the read too, which is what reports it.
