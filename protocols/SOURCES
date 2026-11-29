@@ -15,6 +15,7 @@ Each file keeps its own upstream copyright header.
   relative-pointer-unstable-v1.xml     wayland-protocols 1.49  unstable/relative-pointer/
   ext-workspace-v1.xml                 wayland-protocols 1.49  staging/ext-workspace/
   ext-session-lock-v1.xml              wayland-protocols 1.49  staging/ext-session-lock/
+  ext-data-control-v1.xml              wayland-protocols 1.49  staging/ext-data-control/
   wlr-layer-shell-unstable-v1.xml      interface version 5; no host package ships it.
                                        Taken from noctalia 493367407, protocols/
                                        (md5 fdd485279e7bbe497f8155b7563a1a76)

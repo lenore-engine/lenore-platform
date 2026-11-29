@@ -97,6 +97,7 @@ pub const wayland = if (@import("builtin").target.os.tag == .linux) struct {
     pub const client = @import("backend/linux/wl/client.zig");
     pub const core = @import("backend/linux/wl/protocol/wayland.zig");
     pub const ext_workspace = @import("backend/linux/wl/protocol/ext_workspace_v1.zig");
+    pub const ext_data_control = @import("backend/linux/wl/protocol/ext_data_control_v1.zig");
 } else struct {};
 
 pub const AudioOutput = @import("audio.zig").Output;

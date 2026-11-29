@@ -15,6 +15,7 @@ const protocol_inputs = [_][]const u8{
     "wlr-layer-shell-unstable-v1.xml",
     "ext-workspace-v1.xml",
     "ext-session-lock-v1.xml",
+    "ext-data-control-v1.xml",
 };
 
 pub fn build(b: *std.Build) void {
