@@ -13,6 +13,7 @@ const wp_viewporter = @import("wl/protocol/viewporter.zig");
 const wp_fractional_scale = @import("wl/protocol/fractional_scale_v1.zig");
 const zwp_constraints = @import("wl/protocol/pointer_constraints_unstable_v1.zig");
 const zwp_relative = @import("wl/protocol/relative_pointer_unstable_v1.zig");
+const zwp_gestures = @import("wl/protocol/pointer_gestures_unstable_v1.zig");
 const wp_cursor = @import("wl/protocol/cursor_shape_v1.zig");
 const zwlr = @import("wl/protocol/wlr_layer_shell_unstable_v1.zig");
 const ext_lock = @import("wl/protocol/ext_session_lock_v1.zig");
@@ -74,6 +75,7 @@ pub const Connection = struct {
     decorations: ?*zxdg.DecorationManagerV1 = null,
     constraints: ?*zwp_constraints.PointerConstraintsV1 = null,
     relative_pointers: ?*zwp_relative.RelativePointerManagerV1 = null,
+    gestures: ?*zwp_gestures.PointerGesturesV1 = null,
     cursor_shapes: ?*wp_cursor.CursorShapeManagerV1 = null,
     data_devices: ?*wl.DataDeviceManager = null,
     layer_shell: ?*zwlr.ZwlrLayerShellV1 = null,
@@ -184,6 +186,13 @@ fn onRegistry(_: *wl.Registry, event: wl.Registry.Event, connection: *Connection
             connection.bindGlobal(
                 zwp_relative.RelativePointerManagerV1,
                 &connection.relative_pointers,
+                global.name,
+                interface,
+                global.version,
+            );
+            connection.bindGlobal(
+                zwp_gestures.PointerGesturesV1,
+                &connection.gestures,
                 global.name,
                 interface,
                 global.version,
@@ -312,6 +321,13 @@ pub const Platform = struct {
         }
         if (connection.cursor_shapes) |shapes| shapes.destroy();
         if (connection.relative_pointers) |relative| relative.destroy();
+        // zwp_pointer_gestures_v1.release exists from version 2.
+        if (connection.gestures) |gestures| {
+            if (gestures.proxy().version() >= zwp_gestures.PointerGesturesV1.since.release)
+                gestures.release()
+            else
+                gestures.proxy().destroy();
+        }
         if (connection.constraints) |constraints| constraints.destroy();
         if (connection.decorations) |decorations| decorations.destroy();
         if (connection.fractional_scales) |scales| scales.destroy();
@@ -846,6 +862,11 @@ const Role = union(enum) {
         options: window.PopupOptions,
         // The token of the last reposition asked for.
         repositions: u32 = 0,
+        // Where the compositor puts it, relative to its parent's window
+        // geometry: as the sequence under way says, and as the last one
+        // applied said (xdg-shell.xml, xdg_popup.configure).
+        pending_place: [2]i32 = .{ 0, 0 },
+        place: ?[2]i32 = null,
     },
     lock: *session_lock.Surface,
 };
@@ -1041,6 +1062,13 @@ pub const Window = struct {
             },
             .toplevel, .popup, .lock => {},
         }
+    }
+
+    pub fn popupPlace(self: *const Window) ?[2]i32 {
+        return switch (self.role) {
+            .popup => |role| role.place,
+            .toplevel, .layer, .lock => null,
+        };
     }
 
     pub fn resizePopup(self: *Window, size: Extent2D) window.ResizePopupError!void {
@@ -1259,7 +1287,10 @@ pub const Window = struct {
             switch (self.role) {
                 .toplevel => |role| role.xdg_surface.ackConfigure(configure),
                 .layer => |layer_surface| layer_surface.ackConfigure(configure),
-                .popup => |role| role.xdg_surface.ackConfigure(configure),
+                .popup => |*role| {
+                    role.xdg_surface.ackConfigure(configure);
+                    role.place = role.pending_place;
+                },
                 .lock => |slot| slot.ack(configure),
             }
             self.configured = true;
@@ -1426,14 +1457,18 @@ fn onPopup(_: *xdg.Popup, event: xdg.Popup.Event, self: *Window) void {
         .configure => |configure| {
             // Applied with the xdg_surface.configure that closes the sequence,
             // as a toplevel's is. The position is where the compositor put
-            // the popup, relative to its parent, and nothing here draws by it
-            // (xdg-shell.xml, xdg_popup.configure). The size is the window
+            // the popup, relative to its parent (xdg-shell.xml,
+            // xdg_popup.configure), which popupPlace reads. The size is the window
             // geometry's, which is the whole surface because nothing here
             // sets one. A non-positive size is not in the protocol and falls
             // back to the one asked for.
             const width: u32 = if (configure.width > 0) @intCast(configure.width) else self.preferred.width;
             const height: u32 = if (configure.height > 0) @intCast(configure.height) else self.preferred.height;
             self.pending_logical = viewportExtent(width, height);
+            switch (self.role) {
+                .popup => |*role| role.pending_place = .{ configure.x, configure.y },
+                .toplevel, .layer, .lock => {},
+            }
         },
         // Dismissed by the compositor and already unmapped, and the client is
         // to destroy it (xdg_popup.popup_done).

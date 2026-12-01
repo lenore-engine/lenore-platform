@@ -709,6 +709,14 @@ pub const Window = struct {
         return self.impl.setLayerSize(size, exclusive);
     }
 
+    // Where the compositor put a popup, in logical units relative to its
+    // parent's window geometry, as the last configure applied said
+    // (xdg-shell.xml, xdg_popup.configure). Null before the first, and for a
+    // window, a layer surface or a lock surface.
+    pub fn popupPlace(self: *const Window) ?[2]i32 {
+        return self.impl.popupPlace();
+    }
+
     // Asks for a popup of `size`, placed by the rules it was created with.
     // The compositor answers with the size it gives, which arrives as
     // SurfaceMetrics as the first did, and it may skip all but the last of
