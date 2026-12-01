@@ -352,6 +352,14 @@ pub const CreatePopupError = error{
     InvalidPopupSize,
     WindowCreationFailed,
 };
+pub const ResizePopupError = error{
+    InvalidPopupSize,
+    // The compositor's xdg-shell is older than version 3, which has no way
+    // to place a mapped popup again (xdg-shell.xml, xdg_popup.reposition).
+    Unsupported,
+    // libwayland made no positioner, as when it is out of memory.
+    ResizeFailed,
+};
 pub const SessionLockError = error{
     // The compositor does not offer ext-session-lock-v1.
     SessionLockUnavailable,
@@ -699,6 +707,15 @@ pub const Window = struct {
     // calling it on another target does not compile.
     pub fn setLayerSize(self: *Window, size: Extent2D, exclusive: ExclusiveZone) error{InvalidLayerSize}!void {
         return self.impl.setLayerSize(size, exclusive);
+    }
+
+    // Asks for a popup of `size`, placed by the rules it was created with.
+    // The compositor answers with the size it gives, which arrives as
+    // SurfaceMetrics as the first did, and it may skip all but the last of
+    // several asked for at once (xdg-shell.xml, xdg_popup.reposition). A
+    // window, a layer surface or a lock surface ignores this.
+    pub fn resizePopup(self: *Window, size: Extent2D) ResizePopupError!void {
+        return self.impl.resizePopup(size);
     }
 
     // Changes where the pointer and touch reach the surface, for a window, a

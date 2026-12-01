@@ -446,15 +446,8 @@ pub const Platform = struct {
 
         // The compositor copies the rules when get_popup is made, and the
         // positioner can go after it (xdg-shell.xml, xdg_positioner).
-        const positioner = wm_base.createPositioner() catch return error.WindowCreationFailed;
+        const positioner = positionerFor(wm_base, options) catch return error.WindowCreationFailed;
         defer positioner.destroy();
-        const largest = std.math.maxInt(i32);
-        positioner.setSize(@intCast(@min(options.size.width, largest)), @intCast(@min(options.size.height, largest)));
-        positioner.setAnchorRect(options.rect.x, options.rect.y, options.rect.width, options.rect.height);
-        positioner.setAnchor(positionerPlacement(xdg.Positioner.Anchor, options.anchor));
-        positioner.setGravity(positionerPlacement(xdg.Positioner.Gravity, options.gravity));
-        positioner.setConstraintAdjustment(adjustmentBits(options.adjustment));
-        positioner.setOffset(options.offset[0], options.offset[1]);
 
         const surface = compositor.createSurface() catch return error.WindowCreationFailed;
         errdefer surface.destroy();
@@ -513,6 +506,7 @@ pub const Platform = struct {
                 .xdg_surface = xdg_surface,
                 .popup = popup,
                 .grabbed = grabbed,
+                .options = options,
             } },
             .viewport = scaling.viewport,
             .fractional_scale = scaling.fractional_scale,
@@ -749,6 +743,19 @@ fn exclusiveZone(zone: window.ExclusiveZone) i32 {
     };
 }
 
+// A positioner holding the rules of `options`.
+fn positionerFor(wm_base: *xdg.WmBase, options: window.PopupOptions) !*xdg.Positioner {
+    const positioner = try wm_base.createPositioner();
+    const largest = std.math.maxInt(i32);
+    positioner.setSize(@intCast(@min(options.size.width, largest)), @intCast(@min(options.size.height, largest)));
+    positioner.setAnchorRect(options.rect.x, options.rect.y, options.rect.width, options.rect.height);
+    positioner.setAnchor(positionerPlacement(xdg.Positioner.Anchor, options.anchor));
+    positioner.setGravity(positionerPlacement(xdg.Positioner.Gravity, options.gravity));
+    positioner.setConstraintAdjustment(adjustmentBits(options.adjustment));
+    positioner.setOffset(options.offset[0], options.offset[1]);
+    return positioner;
+}
+
 // The positioner's anchor and gravity are two enums with the same members,
 // and both call the centre `none` (xdg-shell.xml, xdg_positioner).
 fn positionerPlacement(comptime T: type, placement: window.Placement) T {
@@ -835,6 +842,10 @@ const Role = union(enum) {
         // Whether it asked for an explicit grab, which a popup opened on it
         // needs before it may ask for one.
         grabbed: bool,
+        // The rules it was placed by, which a new size is placed by again.
+        options: window.PopupOptions,
+        // The token of the last reposition asked for.
+        repositions: u32 = 0,
     },
     lock: *session_lock.Surface,
 };
@@ -1030,6 +1041,32 @@ pub const Window = struct {
             },
             .toplevel, .popup, .lock => {},
         }
+    }
+
+    pub fn resizePopup(self: *Window, size: Extent2D) window.ResizePopupError!void {
+        const role = switch (self.role) {
+            .popup => |*role| role,
+            .toplevel, .layer, .lock => return,
+        };
+        var options = role.options;
+        options.size = size;
+        try options.validate();
+        // "since 3" (xdg-shell.xml, xdg_popup.reposition). The popup's
+        // version is the xdg_wm_base's it was made from.
+        if (role.popup.proxy().version() < 3) return error.Unsupported;
+        // createPopup could not have made the popup without it, and nothing
+        // unbinds it before Platform.deinit.
+        const wm_base = self.connection.wm_base.?;
+        const positioner = positionerFor(wm_base, options) catch return error.ResizeFailed;
+        defer positioner.destroy();
+        role.repositions +%= 1;
+        // Answered by repositioned, then xdg_popup.configure with the size,
+        // then xdg_surface.configure (xdg-shell.xml, xdg_popup.reposition),
+        // which onPopup and the surface's configure take as they take the
+        // first. A configure that leaves the size out falls back to this.
+        role.popup.reposition(positioner, role.repositions);
+        role.options = options;
+        self.preferred = size;
     }
 
     pub fn setAspect(self: *Window, aspect: ?window.Aspect) void {
@@ -1401,7 +1438,9 @@ fn onPopup(_: *xdg.Popup, event: xdg.Popup.Event, self: *Window) void {
         // Dismissed by the compositor and already unmapped, and the client is
         // to destroy it (xdg_popup.popup_done).
         .popup_done => self.closed = true,
-        // Only in answer to xdg_popup.reposition, which nothing here sends.
+        // In answer to xdg_popup.reposition, ahead of the configure that
+        // carries the size; the token is not needed, since the last size
+        // asked for is the one kept and the configure says what was given.
         .repositioned => {},
     }
 }
