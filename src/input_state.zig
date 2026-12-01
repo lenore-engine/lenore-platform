@@ -74,7 +74,7 @@ pub const InputState = struct {
                 }
             },
             .surface_metrics => |metrics| self.metrics = metrics,
-            .text, .scroll, .cursor_leave => {},
+            .text, .scroll, .pinch, .cursor_leave => {},
         }
     }
 

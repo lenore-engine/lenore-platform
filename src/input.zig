@@ -11,8 +11,8 @@ pub const initial_event_capacity: usize = 64;
 
 // A staleness ceiling, not a memory one: past some backlog, replaying seconds of
 // old clicks and text after a stall is worse than reporting the loss, and the
-// queue's overflow is that report. 8192 events is 384 KiB. Provisional — to be
-// set from a measured session via takePeakOccupancy.
+// queue's overflow is that report. 8192 events of 48 bytes is 384 KiB.
+// Provisional: set it from a measured session via takePeakOccupancy.
 pub const max_event_capacity: usize = 8192;
 
 // Owns the event queue and the polled state; a backend feeds it through submit.

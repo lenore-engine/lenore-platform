@@ -1,6 +1,5 @@
 const std = @import("std");
 const events = @import("../../../events.zig");
-const posix = @import("posix.zig");
 
 // libxkbcommon, bound by hand. Transcribed from xkbcommon.h, xkbcommon-names.h
 // and xkbcommon-compose.h of libxkbcommon 1.13.1; re-check with
@@ -103,7 +102,7 @@ pub const Keyboard = struct {
     // MAP_PRIVATE is required from wl_keyboard version 7 onwards and is
     // accepted by every earlier one (wayland.xml, wl_keyboard.keymap).
     pub fn setKeymapFd(self: *Keyboard, fd: i32, size: u32) bool {
-        defer _ = posix.close(fd);
+        defer _ = std.c.close(fd);
 
         const mapping = std.posix.mmap(
             null,

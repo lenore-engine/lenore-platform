@@ -7,8 +7,8 @@ const std = @import("std");
 pub const Clock = struct {
     io: std.Io,
     // Origin for the u64 timestamps below. Io.Timestamp is an i96 count from an
-    // unspecified point; events carry u64 nanoseconds from here instead — 584
-    // years of range, and zero is valid at initialization.
+    // unspecified point; events carry u64 nanoseconds from here instead. That
+    // is 584 years of range (2^64 ns), and zero is valid at initialization.
     origin: std.Io.Timestamp,
 
     // .awake is CLOCK_MONOTONIC on Linux (std/Io.zig, Clock.awake). Backends

@@ -20,7 +20,8 @@ const ext_lock = @import("wl/protocol/ext_session_lock_v1.zig");
 const Outputs = @import("wl/outputs.zig").Outputs;
 const session_lock = @import("wl/session_lock.zig");
 const seat_module = @import("wl/seat.zig");
-const wl_posix = @import("wl/posix.zig");
+const clipboard = @import("wl/clipboard.zig");
+const termination = @import("termination.zig");
 
 // Native Wayland backend.
 //
@@ -63,6 +64,8 @@ const configure_round_trips = 2;
 
 // A wait is a poll(2) set.
 pub const WaitSlot = linux.pollfd;
+// The compositor's socket and the termination pipe.
+pub const own_slots = 2;
 
 pub const Connection = struct {
     display: *wl.Display,
@@ -245,7 +248,9 @@ pub const Platform = struct {
     pub fn init() window.InitError!Platform {
         // Before any pipe exists: a clipboard write whose reader closed early
         // would otherwise end the process rather than answer EPIPE.
-        wl_posix.ignoreBrokenPipe();
+        clipboard.ignoreBrokenPipe();
+        termination.install() catch return error.PlatformUnavailable;
+        errdefer termination.uninstall();
 
         const display = client.connect(null) orelse {
             std.log.err("wayland: no compositor on $WAYLAND_DISPLAY", .{});
@@ -300,6 +305,7 @@ pub const Platform = struct {
     }
 
     pub fn deinit(self: *Platform) void {
+        defer termination.uninstall();
         const connection = self.connection;
         if (connection.seat) |*seat| seat.deinit();
         connection.session_lock.deinit();
@@ -579,13 +585,17 @@ pub const Platform = struct {
         };
     }
 
+    pub fn terminationRequested(_: *const Platform) bool {
+        return termination.requestedClose();
+    }
+
     pub fn pollEvents(self: *Platform) void {
-        var own_slot: [1]WaitSlot = undefined;
+        var own_slot: [own_slots]WaitSlot = undefined;
         self.pump(.{ .timeout = 0 }, &.{}, &own_slot);
     }
 
     pub fn waitEvents(self: *Platform) void {
-        var own_slot: [1]WaitSlot = undefined;
+        var own_slot: [own_slots]WaitSlot = undefined;
         self.pump(.blocking, &.{}, &own_slot);
     }
 
@@ -594,7 +604,7 @@ pub const Platform = struct {
     }
 
     pub fn waitEventsTimeout(self: *Platform, seconds: f64) void {
-        var own_slot: [1]WaitSlot = undefined;
+        var own_slot: [own_slots]WaitSlot = undefined;
         self.pump(timeoutOf(seconds), &.{}, &own_slot);
     }
 
@@ -619,8 +629,8 @@ pub const Platform = struct {
         // otherwise the wait takes the sources that have a slot and leaves the
         // rest unwatched for this turn.
         std.debug.assert(slots.len >= window.waitSlots(all_sources.len));
-        if (slots.len == 0) return;
-        const sources = all_sources[0..@min(all_sources.len, slots.len - 1)];
+        if (slots.len < own_slots) return;
+        const sources = all_sources[0..@min(all_sources.len, slots.len - own_slots)];
 
         const connection = self.connection;
         if (connection.lost) return;
@@ -670,6 +680,9 @@ pub const Platform = struct {
             if (source.write) events |= linux.POLL.OUT;
             slot.* = .{ .fd = source.fd, .events = events };
         }
+        // Last, after the sources, so their slots keep the indices they had.
+        const signal_slot = &fds[fds.len - 1];
+        signal_slot.* = .{ .fd = termination.descriptor(), .events = linux.POLL.IN };
         for (fds) |*slot| slot.revents = 0;
 
         var limit: linux.timespec = undefined;
@@ -690,6 +703,7 @@ pub const Platform = struct {
         }
         _ = client.dispatchPending(display) catch return connection.fail();
 
+        if (woken and signal_slot.revents != 0) _ = termination.take();
         if (woken) {
             for (sources, fds[1..][0..sources.len]) |*source, slot| {
                 source.ready = .{
@@ -958,7 +972,7 @@ pub const Window = struct {
     }
 
     pub fn shouldClose(self: *Window) bool {
-        return self.closed or self.connection.lost;
+        return self.closed or self.connection.lost or termination.requestedClose();
     }
 
     pub fn nativeHandles(self: *Window) window.NativeHandles {
@@ -1169,7 +1183,7 @@ pub const Window = struct {
         // libwayland duplicates a descriptor as the request is marshalled
         // (wayland 1.26.0, src/connection.c:849, wl_closure_marshal), so this
         // one can go as soon as the pool is asked for.
-        defer _ = wl_posix.close(fd);
+        defer _ = std.c.close(fd);
         const pool = shm.createPool(fd, @intCast(size)) catch return error.SharedMemoryFailed;
         // The memory stays for as long as a buffer made from it does
         // (wayland.xml, wl_shm_pool.destroy).
@@ -1349,7 +1363,7 @@ fn sharedMemory(pixels: []const u32, size: usize) error{SharedMemoryFailed}!i32 
     const created = linux.memfd_create("lenore-pixels", linux.MFD.CLOEXEC);
     if (linux.errno(created) != .SUCCESS) return error.SharedMemoryFailed;
     const fd: i32 = @intCast(created);
-    errdefer _ = wl_posix.close(fd);
+    errdefer _ = std.c.close(fd);
 
     if (linux.errno(linux.ftruncate(fd, @intCast(size))) != .SUCCESS) return error.SharedMemoryFailed;
     const mapping = std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0) catch

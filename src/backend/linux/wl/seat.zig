@@ -7,10 +7,10 @@ const client = @import("client.zig");
 const wl = @import("protocol/wayland.zig");
 const zwp_constraints = @import("protocol/pointer_constraints_unstable_v1.zig");
 const zwp_relative = @import("protocol/relative_pointer_unstable_v1.zig");
+const zwp_gestures = @import("protocol/pointer_gestures_unstable_v1.zig");
 const wp_cursor = @import("protocol/cursor_shape_v1.zig");
 const clipboard_module = @import("clipboard.zig");
 const keycodes = @import("keycodes.zig");
-const posix = @import("posix.zig");
 const xkb = @import("xkb.zig");
 const Wayland = @import("../Wayland.zig");
 
@@ -78,6 +78,14 @@ pub const Seat = struct {
     locked: ?*zwp_constraints.LockedPointerV1 = null,
     relative: ?*zwp_relative.RelativePointerV1 = null,
 
+    pinch: ?*zwp_gestures.PointerGesturePinchV1 = null,
+    // The window the pinch under way began on, which its updates and end go
+    // to whatever the pointer focus does meanwhile.
+    pinch_window: ?*Wayland.Window = null,
+    // The last scale the compositor sent that could be divided by, against
+    // the gesture's beginning.
+    pinch_scale: f32 = 1,
+
     pub fn init(connection: *Wayland.Connection, seat: *wl.Seat) Seat {
         return .{ .connection = connection, .seat = seat };
     }
@@ -86,6 +94,8 @@ pub const Seat = struct {
         if (self.clipboard) |*clipboard| clipboard.deinit();
         self.releaseConstraint();
         if (self.cursor_shape) |shape| shape.destroy();
+        // A gesture object made from the pointer goes before it.
+        if (self.pinch) |pinch| pinch.destroy();
         if (self.pointer) |pointer| release(pointer, wl.Pointer.since.release);
         if (self.keyboard) |keyboard| release(keyboard, wl.Keyboard.since.release);
         if (self.xkb) |*keyboard| keyboard.deinit();
@@ -102,6 +112,7 @@ pub const Seat = struct {
             self.mode = .normal;
         }
         if (self.repeat.window == target) self.repeat.armed = false;
+        if (self.pinch_window == target) self.pinch_window = null;
     }
 
     pub fn setCursorMode(
@@ -226,16 +237,33 @@ pub const Seat = struct {
         // theme through wl_shm. Nothing here does, so the compositor keeps
         // whatever cursor it had when the pointer entered.
         if (self.connection.cursor_shapes) |manager| {
-            self.cursor_shape = manager.getPointer(pointer) catch |err| {
+            if (manager.getPointer(pointer)) |shape| {
+                self.cursor_shape = shape;
+            } else |err| {
                 std.log.warn("wayland: cannot request a cursor shape: {t}", .{err});
+            }
+        }
+
+        // Without it a touchpad's pinch reaches the window as nothing at all.
+        if (self.connection.gestures) |manager| {
+            const pinch = manager.getPinchGesture(pointer) catch |err| {
+                std.log.warn("wayland: cannot request pinch gestures: {t}", .{err});
                 return;
             };
+            pinch.setListener(*Seat, onPinch, self);
+            self.pinch = pinch;
         }
     }
 
     fn closePointer(self: *Seat) void {
         self.releaseConstraint();
         self.mode = .normal;
+        // A gesture object made from the pointer goes before it.
+        if (self.pinch) |pinch| pinch.destroy();
+        self.pinch = null;
+        if (self.pinch_window) |target| if (target.input) |input|
+            input.submit(.{ .pinch = .{ .phase = .cancel } });
+        self.pinch_window = null;
         if (self.cursor_shape) |shape| shape.destroy();
         if (self.pointer) |pointer| release(pointer, wl.Pointer.since.release);
         self.cursor_shape = null;
@@ -407,6 +435,50 @@ pub const Seat = struct {
         }
     }
 
+    fn onPinch(
+        _: *zwp_gestures.PointerGesturePinchV1,
+        event: zwp_gestures.PointerGesturePinchV1.Event,
+        self: *Seat,
+    ) void {
+        switch (event) {
+            .begin => |begin| {
+                self.pinch_window = self.connection.windowOf(begin.surface);
+                self.pinch_scale = 1;
+                const input = inputOf(self.pinch_window) orelse return;
+                input.submit(.{ .pinch = .{
+                    .phase = .begin,
+                    .fingers = @intCast(@min(begin.fingers, std.math.maxInt(u8))),
+                } });
+            },
+            .update => |update| {
+                const input = inputOf(self.pinch_window) orelse return;
+                // The scale arrives against the beginning and leaves against
+                // the update before (`PinchEvent`). Zero or negative is taken
+                // as no change, and the next positive one is measured from the
+                // last. A fixed-point value is always finite (`Fixed.toFloat`).
+                const scale = update.scale.toFloat();
+                var ratio: f32 = 1;
+                if (scale > 0) {
+                    ratio = scale / self.pinch_scale;
+                    self.pinch_scale = scale;
+                }
+                input.submit(.{ .pinch = .{
+                    .phase = .update,
+                    .delta = .{ update.dx.toFloat(), update.dy.toFloat() },
+                    .scale = ratio,
+                    .rotation = update.rotation.toFloat(),
+                } });
+            },
+            .end => |end| {
+                const input = inputOf(self.pinch_window);
+                self.pinch_window = null;
+                (input orelse return).submit(.{ .pinch = .{
+                    .phase = if (end.cancelled != 0) .cancel else .end,
+                } });
+            },
+        }
+    }
+
     // Keyboard
     // ========
 
@@ -503,12 +575,12 @@ pub const Seat = struct {
 
     fn loadKeymap(self: *Seat, format: u32, fd: i32, size: u32) void {
         const keyboard = if (self.xkb) |*value| value else {
-            _ = posix.close(fd);
+            _ = std.c.close(fd);
             return;
         };
         if (format != @backingInt(wl.Keyboard.KeymapFormat.xkb_v1)) {
             std.log.err("wayland: the compositor sent keymap format {d}, not xkb_v1", .{format});
-            _ = posix.close(fd);
+            _ = std.c.close(fd);
             return;
         }
 

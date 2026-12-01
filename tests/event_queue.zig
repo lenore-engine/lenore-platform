@@ -70,6 +70,37 @@ test "relative payloads accumulate only while adjacent and compatible" {
     try testing.expectEqual(20, batch[0].timestamp_ns);
     try testing.expectEqual(platform.ScrollSource.finger, batch[1].payload.scroll.source);
 }
+test "pinch updates fold into one, the scales multiplied, and begin and end stay apart" {
+    var queue = try platform.EventQueue.initCapacity(testing.allocator, 1, 8);
+    defer queue.deinit(testing.allocator);
+
+    try testing.expect(queue.submit(testing.allocator, 10, .{ .pinch = .{ .phase = .begin, .fingers = 2 } }));
+    try testing.expect(queue.submit(testing.allocator, 20, .{ .pinch = .{
+        .phase = .update,
+        .delta = .{ 1, 2 },
+        .scale = 2,
+        .rotation = 10,
+    } }));
+    try testing.expect(queue.submit(testing.allocator, 30, .{ .pinch = .{
+        .phase = .update,
+        .delta = .{ 3, -1 },
+        .scale = 0.75,
+        .rotation = -4,
+    } }));
+    try testing.expect(queue.submit(testing.allocator, 40, .{ .pinch = .{ .phase = .end } }));
+
+    const batch = try queue.takeBatch();
+    defer queue.releaseBatch();
+    try testing.expectEqual(3, batch.len);
+    try testing.expectEqual(platform.PinchPhase.begin, batch[0].payload.pinch.phase);
+    const folded = batch[1].payload.pinch;
+    try testing.expectEqual([2]f32{ 4, 1 }, folded.delta);
+    try testing.expectEqual(@as(f32, 1.5), folded.scale);
+    try testing.expectEqual(@as(f32, 6), folded.rotation);
+    try testing.expectEqual(3, batch[1].sequence);
+    try testing.expectEqual(30, batch[1].timestamp_ns);
+    try testing.expectEqual(platform.PinchPhase.end, batch[2].payload.pinch.phase);
+}
 test "non-coalescible payloads are barriers" {
     var queue = try platform.EventQueue.initCapacity(testing.allocator, 3, 3);
     defer queue.deinit(testing.allocator);

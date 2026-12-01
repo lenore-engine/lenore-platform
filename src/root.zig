@@ -80,14 +80,17 @@ pub const MouseButtonEvent = events.MouseButtonEvent;
 pub const ScrollPhase = events.ScrollPhase;
 pub const ScrollSource = events.ScrollSource;
 pub const ScrollEvent = events.ScrollEvent;
+pub const PinchPhase = events.PinchPhase;
+pub const PinchEvent = events.PinchEvent;
 pub const FocusEvent = events.FocusEvent;
 pub const SurfaceMetrics = events.SurfaceMetrics;
 pub const Payload = events.Payload;
 pub const Event = events.Event;
 
 // The Wayland transport itself, for an application that speaks a protocol this
-// module has no contract for, such as the compositor's workspaces. What the display is cast from is `NativeDisplay.wayland`, and a
-// second registry on it is the application's own. Its events are dispatched by
+// module has no contract for, such as the compositor's workspaces. What the
+// display is cast from is `NativeDisplay.wayland`, and a second registry on it
+// is the application's own. Its events are dispatched by
 // `Platform`'s pump along with everything else, and its proxies are destroyed
 // before the platform is.
 //

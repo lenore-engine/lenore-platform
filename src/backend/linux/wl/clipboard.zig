@@ -3,7 +3,6 @@ const window_contract = @import("../../../window.zig");
 
 const client = @import("client.zig");
 const wl = @import("protocol/wayland.zig");
-const posix = @import("posix.zig");
 
 // The clipboard, which on Wayland is a selection a seat owns and a pipe the two
 // clients pass bytes through.
@@ -115,14 +114,15 @@ pub const Clipboard = struct {
         const mime = selection.mime orelse return error.ClipboardUnavailable;
 
         var fds: [2]i32 = undefined;
-        if (posix.pipe2(&fds, posix.cloexec) != 0) return error.ClipboardUnavailable;
+        // Close-on-exec: a clipboard pipe must not survive into a child process.
+        if (std.c.pipe2(&fds, .{ .CLOEXEC = true }) != 0) return error.ClipboardUnavailable;
 
         // The owner writes into the descriptor it is handed, so this end is
         // given away and closed here. Keeping it open would mean never seeing
         // the end of the data, because the pipe would still have a writer.
         selection.object.receive(mime.name(), fds[1]);
-        _ = posix.close(fds[1]);
-        defer _ = posix.close(fds[0]);
+        _ = std.c.close(fds[1]);
+        defer _ = std.c.close(fds[0]);
 
         // Nothing is written until the request reaches the compositor, and
         // requests sit in a buffer until something sends them.
@@ -208,11 +208,11 @@ pub const Clipboard = struct {
     }
 
     fn deliver(self: *Clipboard, fd: i32) void {
-        defer _ = posix.close(fd);
+        defer _ = std.c.close(fd);
 
         var written: usize = 0;
         while (written < self.promised.len) {
-            const count = posix.write(
+            const count = std.c.write(
                 fd,
                 self.promised[written..].ptr,
                 self.promised.len - written,
@@ -225,7 +225,7 @@ pub const Clipboard = struct {
 
             // A reader that closed early took as much as it wanted, and the
             // write answers EPIPE rather than ending the process because
-            // posix.ignoreBrokenPipe said so.
+            // `ignoreBrokenPipe` said so.
             return;
         }
     }
@@ -291,7 +291,7 @@ pub const Clipboard = struct {
                 // descriptor closed, or the reader waits for an end that never
                 // comes.
                 if (self.source != object) {
-                    _ = posix.close(request.fd);
+                    _ = std.c.close(request.fd);
                     return;
                 }
                 self.deliver(request.fd);
@@ -316,3 +316,25 @@ pub const Clipboard = struct {
         self.selection = null;
     }
 };
+
+// Ignores SIGPIPE unless the program has already said what it wants.
+//
+// Writing a selection into a pipe whose reader closed early raises SIGPIPE,
+// whose default action is to end the process. The write has to answer EPIPE
+// instead, and there is no per-call way to ask for that on a pipe: MSG_NOSIGNAL
+// is a socket flag.
+//
+// The current disposition is read first, so a program that installed its own
+// handler keeps it.
+pub fn ignoreBrokenPipe() void {
+    var current: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.PIPE, null, &current);
+    if (current.handler.handler != std.posix.SIG.DFL) return;
+
+    const ignore: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.mem.zeroes(std.posix.sigset_t),
+        .flags = 0,
+    };
+    std.posix.sigaction(.PIPE, &ignore, null);
+}

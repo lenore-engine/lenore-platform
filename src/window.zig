@@ -568,14 +568,22 @@ pub const Platform = struct {
         return .{ .impl = try self.impl.createLockSurface(output) };
     }
 
+    // SIGTERM or SIGINT arrived since `init`, read by the last wait. Every
+    // window's `shouldClose` reports it too, so a loop that ends on its window
+    // needs nothing else; this is for a process to ask without one. A second
+    // signal ends the process with the default action.
+    pub fn terminationRequested(self: *const Platform) bool {
+        return self.impl.terminationRequested();
+    }
+
     // Drains pending events into the ring. Returns without waiting.
     pub fn pollEvents(self: *Platform) void {
         self.impl.pollEvents();
     }
 
     // Sleeps until an event arrives. This is where "idle = sleep, never poll"
-    // is actually enforced — used while minimized, where rendering is paused
-    // and there is nothing to do.
+    // is actually enforced. It is used while minimized, where rendering is
+    // paused and there is nothing to do.
     pub fn waitEvents(self: *Platform) void {
         self.impl.waitEvents();
     }
@@ -602,12 +610,12 @@ pub const Platform = struct {
     }
 };
 
-// One descriptor's place in a wait: the platform's own events take one, and
+// One descriptor's place in a wait: the platform's own take `own_slots`, and
 // each source one more.
 pub const WaitSlot = backend.WaitSlot;
 
 pub fn waitSlots(sources: usize) usize {
-    return sources + 1;
+    return sources + backend.own_slots;
 }
 
 pub const WaitSource = struct {

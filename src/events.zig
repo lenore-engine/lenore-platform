@@ -251,6 +251,38 @@ pub const ScrollEvent = struct {
     source: ScrollSource = .unknown,
 };
 
+// Two or more fingers pinching or turning on a touchpad. Every field is
+// relative to the event before it in the same gesture, so a consumer applies
+// each one as it comes and two adjacent updates fold into one: deltas add,
+// `scale` multiplies, `rotation` adds.
+//
+// The protocol sends the scale against the gesture's beginning and the
+// rotation against the event before (pointer-gestures-unstable-v1.xml,
+// zwp_pointer_gesture_pinch_v1.update). For dx and dy it says only "delta";
+// the swipe's update states outright that its deltas are against the previous
+// event, and these are taken the same way. The backend divides the scale by
+// the one before it, which is what makes the three agree.
+//
+// `cancel` ends a gesture the compositor or the hardware called off (the same
+// document, `end` with `cancelled`), and also one the backend can no longer
+// follow because the pointer went away. The protocol asks the client to undo
+// what the gesture changed; how is the consumer's, which may keep the view it
+// had at `begin` or the sums of all three fields since.
+pub const PinchPhase = enum(u8) { begin, update, end, cancel };
+
+pub const PinchEvent = struct {
+    device: DeviceId = .primary,
+    phase: PinchPhase,
+    fingers: u8 = 0,
+    // How far the fingers' centre moved, in logical units, signed like the
+    // cursor's coordinates.
+    delta: [2]f32 = .{ 0, 0 },
+    // How much farther apart the fingers are than at the event before.
+    scale: f32 = 1,
+    // In degrees, positive clockwise on screen.
+    rotation: f32 = 0,
+};
+
 pub const FocusEvent = struct { focused: bool };
 
 // Atomic logical/framebuffer/scale snapshot. `generation` increments with each
@@ -272,6 +304,7 @@ pub const Payload = union(enum) {
     cursor_leave: CursorLeaveEvent,
     mouse_button: MouseButtonEvent,
     scroll: ScrollEvent,
+    pinch: PinchEvent,
     focus: FocusEvent,
     surface_metrics: SurfaceMetrics,
 };

@@ -1,14 +1,14 @@
-//! Growable event queue with ordered coalescing. Native callbacks submit during
-//! the pump; the consumer takes the whole batch at once. Overflow discards it.
+// Growable event queue with ordered coalescing. Native callbacks submit during
+// the pump; the consumer takes the whole batch at once. Overflow discards it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const events = @import("events.zig");
 
 // takeBatch hands out a slice of the queue's storage, which the next submit
-// overwrites from index 0 — the one lifetime rule that cannot be checked from a
-// single call site.
-const track_batch = std.debug.runtime_safety;
+// overwrites from index 0. That is the one lifetime rule that cannot be checked
+// from a single call site.
+const track_batch = @import("builtin").mode.runtimeSafety();
 const BatchOutstanding = if (track_batch) bool else void;
 const batch_none: BatchOutstanding = if (track_batch) false else {};
 
@@ -135,6 +135,22 @@ fn coalesce(previous: *events.Event, incoming: events.Event) bool {
                 old.pixel_delta[1] += new.pixel_delta[1];
                 old.line_delta[0] += new.line_delta[0];
                 old.line_delta[1] += new.line_delta[1];
+                previous.sequence = incoming.sequence;
+                previous.timestamp_ns = incoming.timestamp_ns;
+                return true;
+            },
+            else => {},
+        },
+
+        // Relative as well, with the scale a ratio and so multiplied.
+        .pinch => |*old| switch (incoming.payload) {
+            .pinch => |new| if (old.device == new.device and
+                old.phase == .update and new.phase == .update)
+            {
+                old.delta[0] += new.delta[0];
+                old.delta[1] += new.delta[1];
+                old.scale *= new.scale;
+                old.rotation += new.rotation;
                 previous.sequence = incoming.sequence;
                 previous.timestamp_ns = incoming.timestamp_ns;
                 return true;
