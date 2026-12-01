@@ -31,6 +31,7 @@ pub const KeyboardFocus = window.KeyboardFocus;
 pub const LogicalRect = window.LogicalRect;
 pub const Aspect = window.Aspect;
 pub const fitAspect = window.fitAspect;
+pub const fitRequest = window.fitRequest;
 pub const InputRegion = window.InputRegion;
 pub const LayerOptions = window.LayerOptions;
 pub const Placement = window.Placement;

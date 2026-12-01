@@ -45,3 +45,42 @@ test "the largest sides do not overflow the products" {
     try testing.expectEqual(@as(u32, max), fitted[0]);
     try testing.expectEqual(@as(u32, 2), fitted[1]);
 }
+
+fn request(current: [2]u32, proposed: [2]u32, aspect_width: u31, aspect_height: u31) [2]u32 {
+    const taken = platform.fitRequest(
+        .{ .width = current[0], .height = current[1] },
+        .{ .width = proposed[0], .height = proposed[1] },
+        .{ .width = aspect_width, .height = aspect_height },
+    );
+    return .{ taken.width, taken.height };
+}
+
+test "a wider proposal with the height as it was grows the height with it" {
+    try testing.expectEqual([2]u32{ 800, 450 }, request(.{ 640, 360 }, .{ 800, 360 }, 16, 9));
+}
+
+test "a taller proposal with the width as it was grows the width with it" {
+    try testing.expectEqual([2]u32{ 711, 400 }, request(.{ 640, 360 }, .{ 640, 400 }, 16, 9));
+}
+
+test "a narrower or shorter proposal shrinks the other side with it" {
+    try testing.expectEqual([2]u32{ 480, 270 }, request(.{ 640, 360 }, .{ 480, 360 }, 16, 9));
+    try testing.expectEqual([2]u32{ 568, 320 }, request(.{ 640, 360 }, .{ 640, 320 }, 16, 9));
+}
+
+test "a proposal that moved both sides or neither is fitted inside" {
+    try testing.expectEqual([2]u32{ 800, 450 }, request(.{ 640, 360 }, .{ 800, 900 }, 16, 9));
+    try testing.expectEqual([2]u32{ 640, 360 }, request(.{ 640, 360 }, .{ 640, 360 }, 16, 9));
+}
+
+test "a request never takes a side to zero or past a u32" {
+    try testing.expectEqual([2]u32{ 100, 1 }, request(.{ 50, 1 }, .{ 100, 1 }, 1000, 1));
+    const max = std.math.maxInt(u32);
+    const taken = request(.{ 1, 1 }, .{ max, 1 }, 1, std.math.maxInt(u31));
+    try testing.expectEqual(@as(u32, max), taken[0]);
+    try testing.expectEqual(@as(u32, max), taken[1]);
+}
+
+test "an aspect with a zero side takes the proposal as it is" {
+    try testing.expectEqual([2]u32{ 800, 360 }, request(.{ 640, 360 }, .{ 800, 360 }, 0, 9));
+}

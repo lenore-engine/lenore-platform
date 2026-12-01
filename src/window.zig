@@ -55,6 +55,12 @@ pub const WindowOptions = struct {
     app_id: [:0]const u8,
     // The proportions the window keeps while it floats. See `Aspect`.
     aspect: ?Aspect = null,
+    // The size below which the compositor is asked not to configure the
+    // window, in logical units. A request: the compositor may ignore it
+    // (xdg-shell.xml, xdg_toplevel.set_min_size). It is not fitted to `aspect`,
+    // so one that does not match leaves a floating window free to be smaller
+    // than it on the side the proportions shrink.
+    min_size: ?Extent2D = null,
 };
 
 // A width-to-height ratio a window keeps, such as a picture's.
@@ -92,6 +98,37 @@ pub fn fitAspect(size: Extent2D, aspect: Aspect) Extent2D {
     return .{
         .width = @intCast(@max(1, height * aspect.width / aspect.height)),
         .height = size.height,
+    };
+}
+
+// What a floating window takes when it is `current` and the compositor
+// proposes `proposed` for a reason other than a drag: a key binding or a
+// request from a script, which change one side and leave the other as it was.
+// `fitAspect` would shrink that side straight back, since the other side holds
+// the proportions inside it, and the request would do nothing. Here the side
+// the compositor moved decides and the other follows it, past the proposed
+// size if it must. That is allowed where a proposed size is a hint
+// (xdg_toplevel.configure) and not where it is a maximum (xdg_toplevel.state,
+// resizing), so a drag goes through `fitAspect` instead.
+//
+// A proposal that moved both sides or neither is fitted inside, as `fitAspect`
+// does. A side never reaches zero, and one that would pass what a u32 holds is
+// held at it.
+pub fn fitRequest(current: Extent2D, proposed: Extent2D, aspect: Aspect) Extent2D {
+    if (aspect.width == 0 or aspect.height == 0) return proposed;
+    const wider = proposed.width != current.width;
+    const taller = proposed.height != current.height;
+    if (wider == taller) return fitAspect(proposed, aspect);
+
+    const limit = std.math.maxInt(u32);
+    // Both products fit: a u32 by a u31.
+    if (wider) return .{
+        .width = proposed.width,
+        .height = @intCast(@min(limit, @max(1, @as(u64, proposed.width) * aspect.height / aspect.width))),
+    };
+    return .{
+        .width = @intCast(@min(limit, @max(1, @as(u64, proposed.height) * aspect.width / aspect.height))),
+        .height = proposed.height,
     };
 }
 
@@ -768,6 +805,40 @@ pub const Window = struct {
     // another target does not compile.
     pub fn setAspect(self: *Window, aspect: ?Aspect) void {
         self.impl.setAspect(aspect);
+    }
+
+    // The size the compositor recommends a toplevel stay within, in logical
+    // units: for example the output less its panels, so that a window made to
+    // it fits the screen (xdg-shell.xml, xdg_toplevel.configure_bounds). Null
+    // until the compositor has said, which is with the first configure, so
+    // after the first `SurfaceMetrics`, and for any surface that is not a
+    // toplevel. It may change, and a new one comes with a configure.
+    pub fn bounds(self: *const Window) ?Extent2D {
+        return self.impl.bounds();
+    }
+
+    // Takes `size`, fitted to the window's proportions, as the size of a window
+    // that floats, in logical units. Its effect and its limits are those of
+    // `setAspect`: the new size arrives as SurfaceMetrics, to be drawn and so
+    // committed with the next frame; a window that does not float waits for
+    // the compositor's size; and a layer surface, a popup or a lock surface has
+    // its size from elsewhere and ignores this. Before the first configure it
+    // is what the compositor's answer falls back to when it leaves the size to
+    // the client (xdg-shell.xml, xdg_toplevel.configure). Only a backend whose
+    // desktop has such a thing declares it, so calling it on another target
+    // does not compile.
+    pub fn setSize(self: *Window, size: Extent2D) void {
+        self.impl.setSize(size);
+    }
+
+    // Changes the size `WindowOptions.min_size` set, or lets it go with null.
+    // It takes effect with the next commit (xdg-shell.xml,
+    // xdg_toplevel.set_min_size), so with the next frame drawn. Only a
+    // toplevel has one; any other surface ignores this. Only a backend whose
+    // desktop has such a thing declares it, so calling it on another target
+    // does not compile.
+    pub fn setMinSize(self: *Window, size: ?Extent2D) void {
+        self.impl.setMinSize(size);
     }
 
     // Makes `pixels` the surface's content, for a surface no graphics device

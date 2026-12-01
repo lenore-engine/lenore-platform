@@ -29,6 +29,9 @@ test "the window-facing surface is compiled" {
         _ = &platform.Window.popupPlace;
         _ = &platform.Window.setInputRegion;
         _ = &platform.Window.setAspect;
+        _ = &platform.Window.setMinSize;
+        _ = &platform.Window.bounds;
+        _ = &platform.Window.setSize;
         _ = &platform.Window.showPixels;
         _ = &platform.Window.requestFrame;
         _ = &platform.Window.framePending;

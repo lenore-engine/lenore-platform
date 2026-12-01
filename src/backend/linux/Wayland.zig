@@ -377,6 +377,7 @@ pub const Platform = struct {
 
         toplevel.setTitle(options.title);
         toplevel.setAppId(options.app_id);
+        sendMinSize(toplevel, options.min_size);
 
         const decoration = decorate(connection, toplevel);
         errdefer if (decoration) |d| d.destroy();
@@ -920,6 +921,11 @@ pub const Window = struct {
     proposed: Extent2D = .{ .width = 0, .height = 0 },
     floating: bool = true,
 
+    // The size the compositor recommends a toplevel stay within, such as its
+    // output less the panels, from the last configure_bounds. Null while it
+    // has said none. Unused by the other roles.
+    suggested_bounds: ?Extent2D = null,
+
     // A toplevel's configure sequence is a set of events that the
     // xdg_surface.configure closes, and the whole set is meant to be applied at
     // once (xdg-shell.xml, xdg_surface.configure). These accumulate it; the
@@ -1132,6 +1138,42 @@ pub const Window = struct {
     fn keptSize(self: *const Window, size: Extent2D) Extent2D {
         const aspect = self.aspect orelse return size;
         return if (self.floating) window.fitAspect(size, aspect) else size;
+    }
+
+    pub fn bounds(self: *const Window) ?Extent2D {
+        return switch (self.role) {
+            .toplevel => self.suggested_bounds,
+            .layer, .popup, .lock => null,
+        };
+    }
+
+    pub fn setSize(self: *Window, size: Extent2D) void {
+        switch (self.role) {
+            .toplevel => {
+                // The answer to a configure that leaves the size to the
+                // client, which the first one often does.
+                self.preferred = size;
+                if (!self.floating) return;
+                self.pending_logical = self.keptSize(size);
+                if (self.configured) self.applyPending(null);
+            },
+            .layer, .popup, .lock => {},
+        }
+    }
+
+    pub fn setMinSize(self: *Window, size: ?Extent2D) void {
+        switch (self.role) {
+            .toplevel => |role| sendMinSize(role.toplevel, size),
+            .layer, .popup, .lock => {},
+        }
+    }
+
+    // `size` as the window takes it when the compositor asked for it outside
+    // a drag, while it floats: the side the compositor moved from the size the
+    // window has decides and the other follows (`window.fitRequest`).
+    fn requestedSize(self: *const Window, size: Extent2D) Extent2D {
+        const aspect = self.aspect orelse return size;
+        return window.fitRequest(self.logical, size, aspect);
     }
 
     pub fn setInputRegion(self: *Window, region: window.InputRegion) window.InputRegionError!void {
@@ -1420,14 +1462,28 @@ fn onToplevel(_: *xdg.Toplevel, event: xdg.Toplevel.Event, self: *Window) void {
                 .width = if (configure.width > 0) @intCast(configure.width) else self.preferred.width,
                 .height = if (configure.height > 0) @intCast(configure.height) else self.preferred.height,
             };
-            self.floating = floats(configure.states.u32Slice());
-            self.pending_logical = self.keptSize(self.proposed);
+            const states = configure.states.u32Slice();
+            self.floating = floats(states);
+            // A size the compositor left to the client has no side it moved,
+            // and a drag's size is a maximum, so neither may grow a side past
+            // the proposal (`window.fitRequest`).
+            const explicit = configure.width > 0 and configure.height > 0;
+            self.pending_logical = if (explicit and self.floating and !resizing(states))
+                self.requestedSize(self.proposed)
+            else
+                self.keptSize(self.proposed);
         },
         .close => self.closed = true,
-        // A size ceiling and the set of state changes the compositor supports.
-        // Neither is acted on: nothing here asks to be maximized or fullscreen,
-        // and the configure above is already the size that has to be honoured.
-        .configure_bounds, .wm_capabilities => {},
+        // Zero in both means unknown, as if none had been sent
+        // (xdg-shell.xml, xdg_toplevel.configure_bounds). It comes before the
+        // configure it belongs to and only informs the client's own choice.
+        .configure_bounds => |bounds| self.suggested_bounds = if (bounds.width > 0 and bounds.height > 0)
+            .{ .width = @intCast(bounds.width), .height = @intCast(bounds.height) }
+        else
+            null,
+        // The set of state changes the compositor supports, which nothing here
+        // acts on: nothing asks to be maximized or fullscreen.
+        .wm_capabilities => {},
     }
 }
 
@@ -1440,6 +1496,25 @@ fn floats(states: []const u32) bool {
         else => {},
     };
     return true;
+}
+
+// Zero in both is "no minimum" (xdg-shell.xml, xdg_toplevel.set_min_size). A
+// side past what the request carries is held at it.
+fn sendMinSize(toplevel: *xdg.Toplevel, size: ?Extent2D) void {
+    const wanted = size orelse return toplevel.setMinSize(0, 0);
+    toplevel.setMinSize(
+        std.math.cast(i32, wanted.width) orelse std.math.maxInt(i32),
+        std.math.cast(i32, wanted.height) orelse std.math.maxInt(i32),
+    );
+}
+
+// Whether the window is being dragged to a size, in which case the proposed
+// one is a maximum (xdg-shell.xml, xdg_toplevel.state, resizing).
+fn resizing(states: []const u32) bool {
+    for (states) |state| {
+        if (@as(xdg.Toplevel.State, @fromBackingInt(state)) == .resizing) return true;
+    }
+    return false;
 }
 
 fn onLayerSurface(
