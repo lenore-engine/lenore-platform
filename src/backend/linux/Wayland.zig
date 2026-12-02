@@ -1084,6 +1084,16 @@ pub const Window = struct {
         }
     }
 
+    pub fn setLayerMargin(self: *Window, margin: window.Margins) void {
+        switch (self.role) {
+            .layer => |layer_surface| {
+                layer_surface.setMargin(margin.top, margin.right, margin.bottom, margin.left);
+                if (self.listening) self.surface.commit();
+            },
+            .toplevel, .popup, .lock => {},
+        }
+    }
+
     pub fn popupPlace(self: *const Window) ?[2]i32 {
         return switch (self.role) {
             .popup => |role| role.place,

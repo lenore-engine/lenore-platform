@@ -754,6 +754,20 @@ pub const Window = struct {
         return self.impl.setLayerSize(size, exclusive);
     }
 
+    // Moves a layer surface by giving it new margins, which are the distances
+    // from the anchored edges it was created with. The compositor places the
+    // surface again at the next commit
+    // (wlr-layer-shell-unstable-v1.xml, zwlr_layer_surface_v1.set_margin), and
+    // this commits at once, as `setLayerSize` does and with the same caveat
+    // about other pending state. A margin on an edge the surface is not
+    // anchored to has no effect.
+    //
+    // A window, a popup or a lock surface has no such state, and ignores
+    // this. Only a backend whose desktop has layer surfaces declares it.
+    pub fn setLayerMargin(self: *Window, margin: Margins) void {
+        self.impl.setLayerMargin(margin);
+    }
+
     // Where the compositor put a popup, in logical units relative to its
     // parent's window geometry, as the last configure applied said
     // (xdg-shell.xml, xdg_popup.configure). Null before the first, and for a

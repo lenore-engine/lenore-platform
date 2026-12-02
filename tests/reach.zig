@@ -25,6 +25,7 @@ test "the window-facing surface is compiled" {
         _ = &platform.Platform.createLockSurface;
         _ = &platform.Window.setKeyboardFocus;
         _ = &platform.Window.setLayerSize;
+        _ = &platform.Window.setLayerMargin;
         _ = &platform.Window.resizePopup;
         _ = &platform.Window.popupPlace;
         _ = &platform.Window.setInputRegion;
