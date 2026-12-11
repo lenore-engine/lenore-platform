@@ -14,7 +14,7 @@ pub const Control = opaque {};
 pub const Meta = opaque {};
 
 // pipewire/stream.h:246; pipewire/port.h:42 aliases spa/utils/defs.h:93.
-pub const State = enum(c_int) { failed = -1, unconnected = 0, connecting = 1, paused = 2, streaming = 3 };
+pub const State = @import("../../../audio_types.zig").State;
 pub const Direction = enum(c_int) { input = 0, output = 1 };
 // pipewire/stream.h:463-475; pipewire/core.h:60.
 pub const autoconnect: u32 = 1 << 0;

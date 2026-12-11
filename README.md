@@ -69,7 +69,7 @@ Two libraries are not linked at all:
 
 Backends are chosen at compile time, not through a vtable. A backend the target does not use is never analysed, so it cannot fail to link. A target with no backend, or a call its backend does not provide, is a compile error, never a stub that answers "unavailable".
 
-Linux on Wayland is the supported target. A Win32 backend is in progress: it covers the window, input and the system font through DirectWrite so far. Audio output is Linux-only for now.
+Linux on Wayland is the supported target. A Win32 backend is in progress: it covers the window, input, the system font through DirectWrite and audio output through WASAPI so far.
 
 ---
 

@@ -7,6 +7,7 @@ const Extent2D = @import("../../types.zig").Extent2D;
 const api = @import("win32/api.zig");
 const seat_module = @import("win32/input.zig");
 const clipboard = @import("win32/clipboard.zig");
+const termination = @import("win32/termination.zig");
 
 // Native Win32 backend.
 //
@@ -61,6 +62,12 @@ pub const Platform = struct {
         // it, so no call is needed to ask.
         const instance: api.HINSTANCE = @ptrCast(windows.peb().ImageBaseAddress);
 
+        termination.install() catch {
+            std.log.err("win32: cannot handle console control events: {t}", .{windows.GetLastError()});
+            return error.PlatformUnavailable;
+        };
+        errdefer termination.uninstall();
+
         // Per-monitor v2: coordinates in physical pixels, a WM_DPICHANGED when
         // the window moves to a monitor with another scale, and non-client
         // areas scaled by the system. Every other mode has the system scale a
@@ -103,6 +110,7 @@ pub const Platform = struct {
     }
 
     pub fn deinit(self: *Platform) void {
+        defer termination.uninstall();
         if (self.timer) |timer| windows.CloseHandle(timer);
         // Fails while a window of the class still exists, which the contract
         // forbids at this point. Logged rather than asserted: the process is
@@ -182,12 +190,16 @@ pub const Platform = struct {
         };
     }
 
+    pub fn terminationRequested(_: *const Platform) bool {
+        return termination.requestedClose();
+    }
+
     pub fn pollEvents(_: *Platform) void {
         drain();
     }
 
     pub fn waitEvents(_: *Platform) void {
-        wait(0, null, api.INFINITE);
+        wait(&.{termination.event()}, api.INFINITE);
         drain();
     }
 
@@ -202,15 +214,14 @@ pub const Platform = struct {
             // SetWaitableTimer). Rounded up so the wait never ends early.
             const due: api.LARGE_INTEGER = -@as(i64, @intFromFloat(@ceil(bounded * 1e7)));
             if (api.SetWaitableTimer(timer, &due, 0, null, null, .FALSE).toBool()) {
-                const handles = [_]api.HANDLE{timer};
-                wait(handles.len, &handles, api.INFINITE);
+                wait(&.{ timer, termination.event() }, api.INFINITE);
                 return drain();
             }
             std.log.warn("win32: cannot arm the wait timer: {t}", .{windows.GetLastError()});
         }
 
         const milliseconds: api.DWORD = @intFromFloat(@ceil(bounded * std.time.ms_per_s));
-        wait(0, null, milliseconds);
+        wait(&.{termination.event()}, milliseconds);
         drain();
     }
 };
@@ -220,10 +231,10 @@ pub const Platform = struct {
 // MWMO_INPUTAVAILABLE makes the wait return for input that is already queued
 // and has been seen. Without it, a message that a PeekMessageW call looked at
 // without removing counts as old and the wait sleeps over it.
-fn wait(count: api.DWORD, handles: ?[*]const api.HANDLE, milliseconds: api.DWORD) void {
+fn wait(handles: []const api.HANDLE, milliseconds: api.DWORD) void {
     const result = api.MsgWaitForMultipleObjectsEx(
-        count,
-        handles,
+        @intCast(handles.len),
+        handles.ptr,
         milliseconds,
         api.QS_ALLINPUT,
         api.MWMO_INPUTAVAILABLE,
@@ -282,7 +293,7 @@ pub const Window = struct {
     }
 
     pub fn shouldClose(self: *Window) bool {
-        return self.closed;
+        return self.closed or termination.requestedClose();
     }
 
     pub fn nativeHandles(self: *Window) window.NativeHandles {

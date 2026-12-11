@@ -37,34 +37,11 @@ const media_subtype_raw: u32 = 1;
 // renders one plane per channel, so nothing on this side interleaves.
 const audio_format_f32_planar: u32 = 0x206;
 
-// SPA_AUDIO_MAX_CHANNELS (spa/param/audio/raw.h): the positions
-// `spa_audio_info_raw` can hold.
-pub const max_channels = 64;
-
-// Where a channel is meant to be heard (SPA_AUDIO_CHANNEL_*,
-// spa/param/audio/raw.h). The values are assigned by the C enum and were read by
-// compiling that header, not counted.
-pub const Channel = enum(u32) {
-    mono = 2,
-    front_left = 3,
-    front_right = 4,
-    front_center = 5,
-    low_frequency = 6,
-    side_left = 7,
-    side_right = 8,
-    rear_left = 12,
-    rear_right = 13,
-};
-
+const types = @import("../../../audio_types.zig");
+pub const max_channels = types.max_channels;
+pub const Channel = types.Channel;
+pub const AudioFormat = types.Format;
 pub const Error = error{InvalidFormat};
-
-// A stream format: the sample rate, and the position of each channel in plane
-// order. The channel count is the length of `channels`, so the two cannot
-// disagree.
-pub const AudioFormat = struct {
-    rate: u32,
-    channels: []const Channel,
-};
 
 // The object's own header and body take 4 words. Each Id or Int property takes
 // 6: key, flags, the child header, the value and one word of padding, and there

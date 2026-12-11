@@ -54,7 +54,8 @@ test "the window-facing surface is compiled" {
 }
 
 test "the audio server-facing surface is compiled" {
-    if (comptime @import("builtin").target.os.tag == .linux) {
+    const os = @import("builtin").target.os.tag;
+    if (comptime os == .linux or os == .windows) {
         _ = &platform.AudioOutput.open;
         _ = &platform.AudioOutput.close;
         _ = &platform.AudioOutput.setActive;

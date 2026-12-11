@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const backend = switch (builtin.target.os.tag) {
     .linux => @import("backend/linux/PipeWire.zig"),
+    .windows => @import("backend/windows/Wasapi.zig"),
     else => @compileError("lenore-platform has no audio backend for " ++ @tagName(builtin.target.os.tag)),
 };
 

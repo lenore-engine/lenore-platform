@@ -121,4 +121,8 @@ test {
         _ = @import("backend/linux/pw/client.zig");
         _ = @import("backend/linux/PipeWire.zig");
     }
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        _ = @import("backend/windows/win32/termination.zig");
+        _ = @import("backend/windows/Wasapi.zig");
+    }
 }

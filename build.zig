@@ -124,6 +124,9 @@ fn configurePlatform(mod: *std.Build.Module, os: std.Target.Os.Tag) void {
         mod.linkSystemLibrary("user32", .{});
         mod.linkSystemLibrary("kernel32", .{});
         mod.linkSystemLibrary("dwrite", .{});
+        // The audio output: COM for the device, MMCSS for its thread.
+        mod.linkSystemLibrary("ole32", .{});
+        mod.linkSystemLibrary("avrt", .{});
     }
 }
 

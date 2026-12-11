@@ -386,3 +386,21 @@ pub extern "user32" fn GetWindowPlacement(window: HWND, placement: *WINDOWPLACEM
 pub extern "user32" fn SetWindowPlacement(window: HWND, placement: *const WINDOWPLACEMENT) callconv(.winapi) BOOL;
 pub extern "user32" fn MonitorFromWindow(window: HWND, flags: DWORD) callconv(.winapi) ?HMONITOR;
 pub extern "user32" fn GetMonitorInfoW(monitor: HMONITOR, info: *MONITORINFO) callconv(.winapi) BOOL;
+
+// Console control and the event that wakes the wait for it
+// =======================================================
+// wincon.h, synchapi.h, winbase.h
+
+pub const CTRL_C_EVENT = 0;
+pub const CTRL_BREAK_EVENT = 1;
+pub const CTRL_CLOSE_EVENT = 2;
+pub const CTRL_LOGOFF_EVENT = 5;
+pub const CTRL_SHUTDOWN_EVENT = 6;
+
+pub const HandlerRoutine = *const fn (control: DWORD) callconv(.winapi) BOOL;
+
+pub extern "kernel32" fn SetConsoleCtrlHandler(handler: ?HandlerRoutine, add: BOOL) callconv(.winapi) BOOL;
+pub extern "kernel32" fn CreateEventW(attributes: ?*anyopaque, manual_reset: BOOL, initial_state: BOOL, name: ?LPCWSTR) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn SetEvent(event: HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn WaitForSingleObject(handle: HANDLE, milliseconds: DWORD) callconv(.winapi) DWORD;
+pub extern "kernel32" fn Sleep(milliseconds: DWORD) callconv(.winapi) void;

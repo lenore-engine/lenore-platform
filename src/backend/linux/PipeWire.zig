@@ -1,10 +1,11 @@
 const std = @import("std");
 const pw = @import("pw/client.zig");
 const pod = @import("pw/format.zig");
+const types = @import("../../audio_types.zig");
 
-pub const Format = pod.AudioFormat;
-pub const Channel = pod.Channel;
-pub const State = pw.State;
+pub const Format = types.Format;
+pub const Channel = types.Channel;
+pub const State = types.State;
 pub const Error = pw.LoadError || pod.Error || error{
     InvalidQuantum,
     LoopCreationFailed,
@@ -13,33 +14,17 @@ pub const Error = pw.LoadError || pod.Error || error{
     StreamCreationFailed,
     StreamConnectFailed,
 };
-pub const ActiveError = error{SetActiveFailed};
-pub const ProcessFailure = enum(u8) { none, invalid_buffer, time_query_failed, queue_failed };
+pub const ActiveError = types.ActiveError;
+pub const ProcessFailure = types.ProcessFailure;
 
 // pipewire/stream.h:291-411 (PipeWire 1.6.9): now is nanoseconds;
 // graph ticks and delay use rate.num/rate.denom seconds per tick. queued and
 // buffered are stream frames, because this backend sets pw_buffer.size in frames.
-pub const Timing = struct {
-    now_ns: i64,
-    graph_seconds: f64,
-    delay_seconds: f64,
-    queued_frames: u64,
-    buffered_frames: u64,
-};
-
-// Runs on PipeWire's realtime data thread. Must fill every sample and must not
-// allocate, lock, block, or call into Output. Plane slices live only during this
-// call. Timing is the graph snapshot without extrapolation, or null if the time
-// query failed or returned a zero rate; rendering continues in either case.
-pub const Render = *const fn (context: ?*anyopaque, planes: []const []f32, frames: u32, timing: ?Timing) void;
-pub const Options = struct {
-    name: [:0]const u8,
-    format: Format,
-    quantum: u32,
-    render: Render,
-    context: ?*anyopaque = null,
-};
-
+// Render runs on PipeWire's realtime data thread, and a time query that returns
+// a zero rate counts as failed.
+pub const Timing = types.Timing;
+pub const Render = types.Render;
+pub const Options = types.Options;
 // Open in final storage: callbacks retain this address until close returns.
 // Do not copy or move an open Output. open/close/setActive require caller-side
 // serialization; state and processFailure may be read from any thread during
